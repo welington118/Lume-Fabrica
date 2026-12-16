@@ -68,8 +68,10 @@ A escrita em branches requer autorização explícita. `main`, `master`, `produc
 2. Persistência SQLite e auditoria local. (implementado)
 3. Integração GitHub somente leitura.
 4. Executor isolado com permissões mínimas.
-5. Agentes especializados com contratos de entrada/saída.
-6. Integração Android/Gradle e relatórios de build.
-7. Painel de controle.
+5. Contratos e runtime local de agentes com provedor simulado. (implementado parcialmente)
+6. Provedores reais, timeout, gestão segura de segredos e controle de custo.
+7. Executor isolado com permissões mínimas.
+8. Integração Android/Gradle e relatórios de build.
+9. Painel de controle.
 
 Consulte [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
