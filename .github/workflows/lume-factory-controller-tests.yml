@@ -7,7 +7,7 @@ on:
       - ".github/workflows/lume-factory-controller-tests.yml"
   push:
     branches:
-      - "factory/**"
+      - "dev/**"
     paths:
       - "factory/**"
       - ".github/workflows/lume-factory-controller-tests.yml"
