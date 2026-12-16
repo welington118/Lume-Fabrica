@@ -37,3 +37,13 @@ def test_failed_worker_is_persisted(tmp_path):
     assert restored is not None
     assert restored.status == TaskStatus.FAILED
     assert store.list_events(task.id)[-1]["event_type"] == "task_finished"
+
+def test_running_task_is_recovered_after_restart(tmp_path):
+    store = SQLiteTaskStore(tmp_path / "factory.db")
+    task = Task(title="interrupted")
+    task.status = TaskStatus.RUNNING
+    store.save_task(task)
+
+    restarted = Orchestrator(store=SQLiteTaskStore(tmp_path / "factory.db"))
+    assert restarted.tasks[task.id].status == TaskStatus.FAILED
+    assert restarted.store.list_events(task.id)[0]["event_type"] == "task_recovered_after_interruption"
