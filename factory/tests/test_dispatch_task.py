@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from factory.scripts.dispatch_task import TASK_ROUTES, dispatch_task
+from factory.scripts.dispatch_task import TASK_ROUTES, dispatch_task, registered_repositories
 
 
 class DispatchTaskTests(unittest.TestCase):
@@ -26,6 +26,9 @@ class DispatchTaskTests(unittest.TestCase):
         ids = {p["id"] for p in self.profiles["profiles"]}
         self.assertTrue(set(TASK_ROUTES.values()).issubset(ids))
 
+    def test_lume2_repository_is_loaded_from_project_registry(self):
+        self.assertIn("welington118/Lume2-Launcher", registered_repositories())
+
     def test_research_routes_to_researcher_without_execution(self):
         result = dispatch_task(self.task(), self.profiles, self.catalog)
         self.assertEqual(result["profile_id"], "researcher")
@@ -41,8 +44,14 @@ class DispatchTaskTests(unittest.TestCase):
         result = dispatch_task(self.task("deploy_production"), self.profiles, self.catalog)
         self.assertEqual(result["status"], "rejected")
 
-    def test_rejects_other_repository(self):
+    def test_rejects_unregistered_repository(self):
         result = dispatch_task(self.task(repository="someone/else"), self.profiles, self.catalog)
+        self.assertEqual(result["status"], "rejected")
+
+    def test_factory_repository_is_not_implicitly_a_project(self):
+        result = dispatch_task(
+            self.task(repository="welington118/Lume-Fabrica"), self.profiles, self.catalog
+        )
         self.assertEqual(result["status"], "rejected")
 
     def test_rejects_extra_fields(self):
