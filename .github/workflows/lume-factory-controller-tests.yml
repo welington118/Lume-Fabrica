@@ -1,0 +1,93 @@
+name: Lume Factory Controller Tests
+
+on:
+  pull_request:
+    paths:
+      - "factory/**"
+      - ".github/workflows/lume-factory-controller-tests.yml"
+  push:
+    branches:
+      - "factory/**"
+    paths:
+      - "factory/**"
+      - ".github/workflows/lume-factory-controller-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lume-factory-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  controller-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned cryptographic test dependency
+        run: python3 -m pip install --disable-pip-version-check --requirement factory/requirements-crypto.txt
+      - name: Python syntax check
+        run: python3 -m py_compile factory/scripts/factory_controller.py factory/scripts/generate_android_project.py factory/scripts/factory_task_queue.py factory/tests/test_factory_controller.py factory/tests/test_android_project_generator.py factory/tests/test_factory_task_queue.py factory/tests/test_desktop_templates.py factory/tests/test_android_platform_templates.py factory/scripts/validate_os_catalog.py factory/scripts/monitor_official_os_sources.py factory/tests/test_os_catalog.py factory/scripts/validate_unified_project.py factory/tests/test_unified_project.py factory/scripts/plan_cross_platform_work.py factory/tests/test_cross_platform_placement.py factory/scripts/plan_cooperative_workflow.py factory/tests/test_cooperative_workflow.py factory/scripts/plan_parallel_batches.py factory/tests/test_parallel_batches.py factory/scripts/worker_preflight_inventory.py factory/tests/test_worker_preflight_inventory.py factory/scripts/validate_execution_contracts.py factory/tests/test_execution_contracts.py factory/scripts/plan_worker_dispatch.py factory/tests/test_worker_dispatch_planner.py factory/scripts/validate_worker_registry.py factory/tests/test_worker_registry.py factory/scripts/verify_worker_identity_challenge.py factory/tests/test_worker_identity_challenge.py factory/scripts/authorize_worker_for_task.py factory/tests/test_worker_task_authorization.py factory/scripts/validate_autonomous_policy.py factory/tests/test_autonomous_policy.py factory/scripts/classify_test_failure.py factory/tests/test_failure_classifier.py factory/scripts/plan_bounded_repair.py factory/tests/test_bounded_repair_planner.py factory/scripts/repair_attempt_ledger.py factory/tests/test_repair_attempt_ledger.py factory/scripts/verify_audit_anchor.py factory/tests/test_audit_anchor.py factory/scripts/authorize_factory_action.py factory/tests/test_factory_rbac.py factory/scripts/validate_control_plane_message.py factory/tests/test_control_plane_message.py factory/scripts/authenticate_control_plane_message.py factory/tests/test_control_plane_authentication.py factory/scripts/task_lease_manager.py factory/tests/test_task_lease_manager.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s factory/tests -p "test_*.py" -v
+      - name: Validate OS version catalog
+        run: python3 factory/scripts/validate_os_catalog.py
+      - name: Validate worker capability registry and cooperative plan
+        run: |
+          python3 -m json.tool factory/orchestration/worker-capability-matrix.json > /dev/null
+          python3 -m json.tool factory/orchestration/cooperative-workflow.example.json > /dev/null
+          python3 -m json.tool factory/orchestration/worker-inventory.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/task-envelope.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/artifact-handoff.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/worker-dispatch-input.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/worker-registry.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/worker-identity-challenge.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/worker-key-policy.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/test-evidence.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/repair-plan-input.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/repair-plan-output.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/parallel-batch-plan.schema.json > /dev/null
+          python3 -m factory.scripts.plan_parallel_batches --help > /dev/null
+          python3 -m factory.scripts.plan_bounded_repair --help > /dev/null
+          python3 -m factory.scripts.repair_attempt_ledger --help > /dev/null
+          python3 -m factory.scripts.verify_audit_anchor --help > /dev/null
+          python3 -m factory.scripts.authorize_factory_action --help > /dev/null
+          python3 -m json.tool factory/orchestration/authorization-policy.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/control-plane-message.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/trusted-worker-public-keys.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/task-lease-request.schema.json > /dev/null
+          python3 -m json.tool factory/orchestration/task-lease-output.schema.json > /dev/null
+          python3 -m factory.scripts.task_lease_manager --help > /dev/null
+          python3 -m factory.scripts.authenticate_control_plane_message --help > /dev/null
+          python3 -m factory.scripts.validate_control_plane_message --help > /dev/null
+          python3 -m json.tool factory/policies/autonomous-quality-loop.json > /dev/null
+          python3 factory/scripts/validate_autonomous_policy.py
+          python3 -m factory.scripts.classify_test_failure --help > /dev/null
+          python3 -m factory.scripts.authorize_worker_for_task --help > /dev/null
+          python3 -m factory.scripts.verify_worker_identity_challenge --help > /dev/null
+          python3 -m factory.scripts.validate_worker_registry --help > /dev/null
+          python3 -m factory.scripts.plan_worker_dispatch --help > /dev/null
+          python3 -m factory.scripts.validate_execution_contracts --help > /dev/null
+          python3 -m factory.scripts.plan_cooperative_workflow --workflow factory/orchestration/cooperative-workflow.example.json > /dev/null
+          python3 -m factory.scripts.worker_preflight_inventory > /dev/null
+      - name: Validate unified project manifest
+        run: python3 factory/scripts/validate_unified_project.py
+      - name: Validate unified schema and example JSON
+        run: |
+          python3 -m json.tool factory/contracts/unified-project.schema.json > /dev/null
+          python3 -m json.tool factory/projects/unified-example.json > /dev/null
+      - name: Validate project manifest JSON
+        run: python3 -m json.tool factory/projects/lume2-launcher.json > /dev/null
+      - name: Validate agent runtime task contract
+        run: |
+          python3 -m json.tool factory/agents/agent-task.schema.json > /dev/null
+          python3 -m py_compile factory/scripts/agent_runtime_contract.py factory/tests/test_agent_runtime_contract.py
+      - name: Validate skill registry schema and admission policy
+        run: |
+          python3 -m json.tool factory/schemas/skill-registry.schema.json > /dev/null
+          python3 factory/scripts/validate_skill_registry.py
