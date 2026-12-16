@@ -1,0 +1,13 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://lume.factory/schemas/worker-registry-v1.json","title":"Lume Append-only Worker Registration Event Ledger","type":"object",
+ "required":["schema_version","workers"],
+ "properties":{"schema_version":{"const":1},"workers":{"type":"array","items":{"type":"object","required":["worker_id","events"],"properties":{
+  "worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+  "events":{"type":"array","items":{"type":"object","required":["sequence","event_type","actor_id","occurred_at","subject_key_sha256","evidence_ref","evidence_sha256","previous_event_sha256","event_sha256"],"properties":{
+   "sequence":{"type":"integer","minimum":1},"event_type":{"enum":["ENROLLMENT_REQUESTED","IDENTITY_VERIFIED","PREFLIGHT_VERIFIED","ISOLATION_VERIFIED","DEVICE_VERIFIED","READY_FOR_TASK","QUARANTINED","REVOKED"]},
+   "actor_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},"occurred_at":{"type":"string","format":"date-time"},
+   "subject_key_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"evidence_ref":{"type":"string","minLength":1,"maxLength":512},
+   "evidence_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"previous_event_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"event_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}
+  },"additionalProperties":false}}
+ },"additionalProperties":false}}},"additionalProperties":false
+}
