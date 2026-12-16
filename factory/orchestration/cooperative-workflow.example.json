@@ -1,0 +1,11 @@
+{
+  "workflow_id": "unified-app-cooperative-build",
+  "project_id": "example-product",
+  "tasks": [
+    {"task_id": "shared-contracts", "target_platform": "linux", "phase": "static-analysis", "required_capabilities": ["portable-static-analysis"], "parallel_group": "foundation"},
+    {"task_id": "android-build", "depends_on": ["shared-contracts"], "target_platform": "android", "phase": "target-build", "required_capabilities": ["android-build-if-sdk-installed"], "parallel_group": "platform-builds"},
+    {"task_id": "windows-build", "depends_on": ["shared-contracts"], "target_platform": "windows", "phase": "target-build", "required_capabilities": ["windows-build-native"], "parallel_group": "platform-builds"},
+    {"task_id": "android-runtime", "depends_on": ["android-build"], "target_platform": "android", "phase": "runtime-test", "required_capabilities": ["android-runtime-test"], "parallel_group": "platform-runtime-tests"},
+    {"task_id": "windows-runtime", "depends_on": ["windows-build"], "target_platform": "windows", "phase": "runtime-test", "required_capabilities": ["windows-runtime-test"], "parallel_group": "platform-runtime-tests"}
+  ]
+}
