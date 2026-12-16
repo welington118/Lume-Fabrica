@@ -1,0 +1,36 @@
+schema_version: 1
+pipeline_id: linux-desktop-v1
+platform: linux-desktop
+inputs:
+  required: [project_manifest, product_spec, acceptance_criteria, target_distributions]
+phases:
+  - id: intake_and_stack
+    outputs: [scope, architecture_decision, distribution_matrix]
+    gate: targets_and_licenses_are_explicit
+  - id: implementation
+    outputs: [source_diff]
+    gate: patch_is_scoped
+  - id: quality
+    outputs: [static_report, unit_test_report, dependency_report]
+    gate: required_checks_pass
+  - id: build_and_package
+    outputs: [packages, build_logs, artifact_hashes]
+    gate: every_declared_package_validates
+  - id: runtime
+    outputs: [desktop_smoke_report, install_uninstall_report, logs]
+    gate: required_distribution_matrix_passes
+  - id: security_and_licenses
+    outputs: [security_report, sbom, license_report]
+    gate: no_unreviewed_critical_findings
+  - id: independent_review
+    outputs: [review_report, unresolved_risks]
+    gate: independent_review_complete
+  - id: delivery
+    outputs: [draft_pull_request, evidence_index]
+    gate: draft_pr_only
+failure_policy:
+  preserve_logs: true
+  classify_missing_distribution_runner_as_blocked: true
+  allow_package_signing: false
+  allow_repository_publication: false
+  allow_merge: false
