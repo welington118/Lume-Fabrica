@@ -224,12 +224,11 @@
         "contract-test",
         "reviewer"
       ],
-      "capabilities": [
+      "capabilities": [],
+      "conditional_capabilities": [
         "git-if-installed",
         "python-if-installed",
-        "portable-script-work-if-dependencies-installed"
-      ],
-      "conditional_capabilities": [
+        "portable-script-work-if-dependencies-installed",
         "shared-core-tests-if-runtime-compatible",
         "linux-cli-experiments-in-termux",
         "android-device-test-via-local-adb-or-accessibility"

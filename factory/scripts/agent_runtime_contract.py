@@ -108,8 +108,12 @@ def validate_patch_paths(changed_paths: Iterable[str], allowed_paths: Iterable[s
         return [ValidationIssue("DUPLICATE_ALLOWED_PATHS", "patch allowlist must not contain duplicates")]
     allowed = set(allowed_list)
     for path in changed_paths:
-        if not safe_repo_path(path):
+        segments = path.split("/") if isinstance(path, str) else []
+        if (not isinstance(path, str) or not path or "\\" in path or path.startswith("/")
+                or any(segment in {"", ".", ".."} for segment in segments)):
             issues.append(ValidationIssue("UNSAFE_PATCH_PATH", f"unsafe changed path: {path!r}"))
         elif not any(path == root or path.startswith(root.rstrip("/") + "/") for root in allowed):
             issues.append(ValidationIssue("PATCH_OUT_OF_SCOPE", f"changed path is outside task scope: {path}"))
+        elif not safe_repo_path(path):
+            issues.append(ValidationIssue("UNSAFE_PATCH_PATH", f"unsafe changed path: {path!r}"))
     return issues

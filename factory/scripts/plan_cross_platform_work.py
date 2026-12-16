@@ -25,7 +25,9 @@ def plan(task: dict, registry: dict) -> dict:
         if phase in {"target-build", "package-validation"}:
             native_builds = worker.get("native_build_targets", [])
             conditional_builds = worker.get("conditional_build_targets", [])
-            if target in conditional_builds:
+            declared_conditional = any(
+                cap.startswith(target + "-") and "-if-" in cap for cap in required)
+            if target in conditional_builds and declared_conditional:
                 conditional_hits.append("cross-build-target:" + target)
             elif target not in native_builds:
                 missing.append("compatible_build_host_for:" + target)

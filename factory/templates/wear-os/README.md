@@ -10,7 +10,7 @@ Native smartwatch starter using Kotlin, Jetpack Compose for Wear OS and Wear Com
 - Compose BOM: 2026.09.00; Compose compiler plugin: 2.4.10.
 - Kotlin is provided by AGP built-in Kotlin; do not add the legacy `org.jetbrains.kotlin.android` plugin.
 
-These are a pinned starter baseline, not proof of a successful build. Re-check official compatibility before upgrading. Generate and commit the Gradle wrapper using the approved Gradle distribution in a controlled build environment.
+These are a pinned starter baseline, **not build-certified** and not proof of a successful build. Re-check official compatibility before upgrading. Generate and commit the Gradle wrapper using the approved Gradle distribution in a controlled build environment.
 
 ## UX and quality gates
 

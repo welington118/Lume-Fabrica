@@ -33,7 +33,8 @@ def _worker_result(worker, task, now):
     else:
         try:
             expiry = _timestamp(attestation.get("expires_at"), f"{worker_id}.attestation.expires_at")
-            if expiry <= now:
+            task_expiry = _timestamp(task.get("expires_at"), "task.expires_at")
+            if expiry <= now or expiry < task_expiry:
                 reasons.append("attestation_expired")
         except ValueError:
             reasons.append("attestation_expiry_invalid")

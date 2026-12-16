@@ -32,8 +32,10 @@ def validate_input(workflow: dict):
         platform_limits[platform] = _positive_int(limit, f"per_platform_limit[{platform}]", max_parallel)
     by_id = {}
     for task in tasks:
-        if not isinstance(task, dict) or set(task) - TASK_FIELDS:
-            raise ValueError("each task must be an object with only supported fields")
+        if not isinstance(task, dict):
+            raise ValueError("each task must be an object")
+        if set(task) - TASK_FIELDS:
+            raise ValueError("unsupported task fields: " + ", ".join(sorted(set(task) - TASK_FIELDS)))
         task_id = task.get("task_id")
         if not isinstance(task_id, str) or not ID_RE.fullmatch(task_id):
             raise ValueError("every task needs a valid task_id")

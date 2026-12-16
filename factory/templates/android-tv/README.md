@@ -15,4 +15,4 @@ Versions are pinned for reproducibility, not build-certified. Check official com
 
 All primary flows must work with a D-pad/remote from a couch distance. Define deterministic focus order, visible focused states, back behavior, readable typography, safe margins and accessibility. Do not reuse phone layouts. Validate on Android TV emulator and each declared physical TV/device.
 
-No production signing, store upload or runtime/device validation is included in this scaffold.
+Production signing, store upload and runtime/device validation are not included in this scaffold.
