@@ -1,0 +1,27 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema",
+ "$id":"https://lume.factory/schemas/worker-dispatch-input-v1.json",
+ "title":"Lume Plan-only Worker Dispatch Input",
+ "type":"object",
+ "required":["schema_version","task_envelope","workers"],
+ "properties":{
+  "schema_version":{"const":1},
+  "task_envelope":{"type":"object","description":"Must validate against task-envelope-v1.json"},
+  "workers":{"type":"array","items":{
+   "type":"object",
+   "required":["worker_id","trust_state","roles","capabilities","conditional_capabilities","target_runtime","native_build_targets","conditional_build_targets","capacity","attestation"],
+   "properties":{
+    "worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+    "trust_state":{"enum":["UNREGISTERED","IDENTITY_VERIFIED","PREFLIGHT_VERIFIED","ISOLATION_VERIFIED","DEVICE_VERIFIED","READY_FOR_TASK","QUARANTINED"]},
+    "roles":{"type":"array","items":{"type":"string"}},
+    "capabilities":{"type":"array","items":{"type":"string"}},
+    "conditional_capabilities":{"type":"array","items":{"type":"string"}},
+    "target_runtime":{"type":"array","items":{"type":"string"}},
+    "native_build_targets":{"type":"array","items":{"type":"string"}},
+    "conditional_build_targets":{"type":"array","items":{"type":"string"}},
+    "capacity":{"type":"object","required":["available_slots","max_runtime_seconds","max_output_bytes"],"properties":{"available_slots":{"type":"integer","minimum":0},"max_runtime_seconds":{"type":"integer","minimum":0},"max_output_bytes":{"type":"integer","minimum":0}},"additionalProperties":false},
+    "attestation":{"type":"object","required":["verified","expires_at","reference"],"properties":{"verified":{"type":"boolean"},"expires_at":{"type":"string","format":"date-time"},"reference":{"type":"string","minLength":1,"maxLength":512}},"additionalProperties":false}
+   },"additionalProperties":false
+  }}
+ },"additionalProperties":false
+}
