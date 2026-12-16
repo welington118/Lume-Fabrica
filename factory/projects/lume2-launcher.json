@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "project_id": "lume2-launcher",
+  "display_name": "Lume 2 Launcher DEV",
+  "repository": "welington118/Lume2-Launcher",
   "application_id": "br.com.wellington.lumelauncher.dev",
   "platform": "android",
   "min_sdk": 26,
@@ -15,6 +17,5 @@
     "maestro-ui",
     "security-review",
     "independent-review"
-  ],
-  "display_name": "Lume 2 Launcher DEV"
+  ]
 }
