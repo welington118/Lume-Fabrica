@@ -1,0 +1,70 @@
+schema_version: 1
+pipeline_id: android-app-v1
+description: "Pipeline declarativo de criação, validação e entrega de aplicativos Android."
+inputs:
+  required: [project_manifest, product_spec, acceptance_criteria]
+  optional: [reference_designs, existing_source, target_device_matrix]
+phases:
+  - id: intake
+    outputs: [idea_record, scope, non_goals]
+    gate: "scope_is_explicit"
+  - id: specification
+    outputs: [requirements, acceptance_tests, threat_model]
+    gate: "requirements_are_testable"
+  - id: architecture
+    outputs: [architecture_decision_records, dependency_plan, module_map]
+    gate: "no_unapproved_runtime_dependencies"
+  - id: implementation
+    outputs: [source_diff, implementation_notes]
+    gate: "patch_is_scoped_and_reviewable"
+  - id: static_quality
+    outputs: [yaml_report, script_report, kotlin_lint_report, license_report]
+    gate: "all_required_static_checks_pass"
+  - id: unit_tests
+    outputs: [unit_test_report]
+    gate: "all_required_unit_tests_pass"
+  - id: build
+    outputs: [apk_debug, build_log, artifact_sha256]
+    gate: "apk_exists_and_hash_is_recorded"
+  - id: emulator
+    outputs: [device_matrix, install_report, runtime_logs, screenshots]
+    gate: "app_installs_and_starts_on_required_avds"
+  - id: ui_regression
+    outputs: [maestro_reports, interaction_traces]
+    gate: "required_ui_flows_pass"
+  - id: security
+    outputs: [manifest_report, apk_scan, dependency_scan]
+    gate: "no_unreviewed_critical_findings"
+  - id: sbom_and_licenses
+    outputs: [sbom, license_inventory, notices]
+    gate: "all_components_have_reviewed_license"
+  - id: independent_review
+    outputs: [review_report, unresolved_risks]
+    gate: "reviewer_is_independent_from_patch_author"
+  - id: delivery
+    outputs: [draft_pull_request, release_notes, evidence_index]
+    gate: "draft_pr_only"
+failure_policy:
+  retry_limit_per_phase: 2
+  preserve_logs_on_failure: true
+  preserve_failed_test_reports: true
+  classify_infrastructure_blocks: true
+  allow_test_deletion_to_green: false
+  allow_merge: false
+  allow_release_or_publish: false
+  allow_signing_changes: false
+project_isolation:
+  separate_checkout: true
+  separate_workspace: true
+  separate_gradle_user_home: true
+  separate_emulator_data: true
+  separate_artifact_namespace: true
+  share_source_between_projects: false
+  share_signing_material: false
+human_gates:
+  - production_credentials
+  - signing_and_release
+  - app_store_publication
+  - permission_or_privacy_policy_changes
+  - destructive_data_migrations
+  - merge_to_protected_or_release_branch
