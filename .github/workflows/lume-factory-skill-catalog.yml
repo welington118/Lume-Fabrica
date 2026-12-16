@@ -1,0 +1,74 @@
+name: Lume Factory Skill Catalog Tests
+
+on:
+  push:
+    branches:
+      - "dev/**"
+    paths:
+      - "factory/knowledge/**"
+      - "factory/scripts/validate_skill_catalog.py"
+      - "factory/scripts/validate_agent_profiles.py"
+      - "factory/scripts/classify_actions_job.py"
+      - "factory/scripts/dispatch_task.py"
+      - "factory/scripts/task_controller.py"
+      - "factory/scripts/read_only_worker.py"
+      - "factory/scripts/sandbox_contract.py"
+      - "factory/tests/test_skill_catalog.py"
+      - "factory/tests/test_agent_profiles.py"
+      - "factory/tests/test_classify_actions_job.py"
+      - "factory/tests/test_dispatch_task.py"
+      - "factory/tests/test_task_controller.py"
+      - "factory/tests/test_read_only_worker.py"
+      - "factory/tests/test_sandbox_contract.py"
+      - ".github/workflows/lume-factory-skill-catalog.yml"
+  pull_request:
+    branches:
+      - "dev/**"
+    paths:
+      - "factory/knowledge/**"
+      - "factory/scripts/validate_skill_catalog.py"
+      - "factory/scripts/validate_agent_profiles.py"
+      - "factory/scripts/classify_actions_job.py"
+      - "factory/scripts/dispatch_task.py"
+      - "factory/scripts/task_controller.py"
+      - "factory/scripts/read_only_worker.py"
+      - "factory/scripts/sandbox_contract.py"
+      - "factory/tests/test_skill_catalog.py"
+      - "factory/tests/test_agent_profiles.py"
+      - "factory/tests/test_classify_actions_job.py"
+      - "factory/tests/test_dispatch_task.py"
+      - "factory/tests/test_task_controller.py"
+      - "factory/tests/test_read_only_worker.py"
+      - "factory/tests/test_sandbox_contract.py"
+      - ".github/workflows/lume-factory-skill-catalog.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lume-factory-skill-catalog-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-skill-catalog:
+    name: Validate factory registry and read-only worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Check Python version
+        run: python3 --version
+
+      - name: Validate machine-readable skill catalog
+        run: python3 factory/scripts/validate_skill_catalog.py
+
+      - name: Validate declarative agent profiles
+        run: python3 factory/scripts/validate_agent_profiles.py
+
+      - name: Run factory unit tests
+        run: python3 -m unittest discover -s factory/tests -p 'test_*.py' -v
