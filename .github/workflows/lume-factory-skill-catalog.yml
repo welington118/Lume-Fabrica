@@ -23,7 +23,7 @@ on:
       - ".github/workflows/lume-factory-skill-catalog.yml"
   pull_request:
     branches:
-      - "dev/**"
+      - "main"
     paths:
       - "factory/knowledge/**"
       - "factory/scripts/validate_skill_catalog.py"
