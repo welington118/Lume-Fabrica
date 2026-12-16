@@ -1,0 +1,41 @@
+name: Android reutilizável (modelo para projetos autorizados)
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        type: string
+        default: "17"
+      test-command:
+        type: string
+        default: "./gradlew test"
+      build-command:
+        type: string
+        default: "./gradlew assembleDebug"
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - name: Testes
+        run: ${{ inputs.test-command }}
+      - name: Android Lint
+        run: ./gradlew lint || true
+      - name: Compilar APK Debug
+        run: ${{ inputs.build-command }}
+      - name: SHA-256 dos APKs gerados
+        run: find . -name '*.apk' -type f -exec sha256sum {} \;
+      - name: Guardar artefatos do workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug
+          path: "**/*.apk"
+          if-no-files-found: warn
