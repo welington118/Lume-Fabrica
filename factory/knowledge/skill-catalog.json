@@ -1,0 +1,273 @@
+{
+  "catalog_version": 1,
+  "repository": "welington118/Lume2-Launcher",
+  "policy": {
+    "default_cost": "zero",
+    "external_code_transfer": "requires_explicit_authorization",
+    "secrets_allowed": false,
+    "production_credentials_allowed": false,
+    "protected_branches": [
+      "main",
+      "master",
+      "PLAY",
+      "production",
+      "release"
+    ],
+    "write_scope": "dev/**",
+    "pull_requests": "draft_only",
+    "auto_merge": false,
+    "auto_publish": false,
+    "untrusted_code_execution": "blocked_until_isolated_sandbox_verified",
+    "allowed_technology_models": [
+      "open_source_free_to_use_and_operate",
+      "self_hosted_free_software",
+      "perpetual_license_without_mandatory_subscription"
+    ],
+    "paid_services_allowed": false,
+    "paid_api_allowed": false,
+    "mandatory_subscription_allowed": false,
+    "usage_based_billing_allowed": false,
+    "required_license_evidence": [
+      "exact_spdx_or_vendor_license",
+      "version_or_immutable_commit",
+      "commercial_use_rights_when_applicable",
+      "redistribution_and_notice_obligations"
+    ],
+    "perpetual_license_exception": "proprietary_software_only_if_legitimate_perpetual_license_has_no_mandatory_subscription_or_renewal",
+    "operating_cost": "zero_required_cost"
+  },
+  "skills": [
+    {
+      "id": "github.repository_read",
+      "category": "github",
+      "status": "available",
+      "capability": "Read repository metadata and files through the connected GitHub integration.",
+      "execution": "connected_integration",
+      "cost": "zero_additional_cost_assumed",
+      "network": true,
+      "external_code_transfer": false,
+      "source": "connected GitHub integration",
+      "evidence": [
+        "repository metadata read verified in this session"
+      ],
+      "limitations": [
+        "Availability depends on the connected account and repository permissions."
+      ]
+    },
+    {
+      "id": "github.dev_branch_write",
+      "category": "github",
+      "status": "available",
+      "capability": "Create an isolated DEV branch and write repository files through the connected GitHub integration.",
+      "execution": "connected_integration",
+      "cost": "zero_additional_cost_assumed",
+      "network": true,
+      "external_code_transfer": false,
+      "source": "connected GitHub integration",
+      "evidence": [
+        "DEV branch creation verified in this session"
+      ],
+      "limitations": [
+        "Only use dev/**; never write protected branches."
+      ]
+    },
+    {
+      "id": "github.draft_pull_request",
+      "category": "github",
+      "status": "available",
+      "capability": "Create and inspect Draft pull requests.",
+      "execution": "connected_integration",
+      "cost": "zero_additional_cost_assumed",
+      "network": true,
+      "external_code_transfer": false,
+      "source": "connected GitHub integration",
+      "evidence": [
+        "Draft PR metadata and patches retrieved in this session"
+      ],
+      "limitations": [
+        "No merge or publication authority is implied."
+      ]
+    },
+    {
+      "id": "github.actions_metadata",
+      "category": "ci",
+      "status": "available",
+      "capability": "Inspect workflow run and job metadata.",
+      "execution": "connected_integration",
+      "cost": "zero_additional_cost_assumed",
+      "network": true,
+      "external_code_transfer": false,
+      "source": "connected GitHub integration",
+      "evidence": [
+        "GitHub Actions run and job metadata successfully retrieved through the connected integration.",
+        "Run 48998979088 / job 150710862116: completed failure, runner_id=0, runner_name empty, steps empty.",
+        "Run 48998981705 / job 150710866674: completed failure, runner_id=0, runner_name empty, steps empty."
+      ],
+      "limitations": [
+        "Metadata inspection works, but the jobs have no assigned runner and no executed steps; logs cannot be used to diagnose source-level failures."
+      ]
+    },
+    {
+      "id": "factory.task_contract_validation",
+      "category": "factory",
+      "status": "evaluated",
+      "capability": "Validate task contracts and patch path boundaries using the existing Python module.",
+      "execution": "repository_code",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "factory/scripts/agent_runtime_contract.py",
+      "evidence": [
+        "Source inspected; full suite not executed in this session"
+      ],
+      "limitations": [
+        "Validation primitives do not execute agents, sandboxes, GitHub operations, or patches."
+      ]
+    },
+    {
+      "id": "factory.isolated_worker",
+      "category": "runtime",
+      "status": "blocked",
+      "capability": "Execute a worker in a disposable sandbox with network and secrets disabled.",
+      "execution": "sandbox",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "not yet implemented",
+      "evidence": [],
+      "limitations": [
+        "No verified sandbox runtime exists in the current repository integration."
+      ]
+    },
+    {
+      "id": "android.gradle_build",
+      "category": "android",
+      "status": "blocked",
+      "capability": "Run a reproducible Gradle Android debug build and preserve logs.",
+      "execution": "github_actions_or_local_runner",
+      "cost": "zero",
+      "network": true,
+      "external_code_transfer": false,
+      "source": "Android Gradle project and CI workflows",
+      "evidence": [
+        "A build workflow run exists but its job steps and logs were unavailable"
+      ],
+      "limitations": [
+        "A real runner and retrievable build logs are required before claiming a build result."
+      ]
+    },
+    {
+      "id": "android.device_validation",
+      "category": "android",
+      "status": "planned",
+      "capability": "Install and validate the launcher on a physical Android device.",
+      "execution": "physical_device",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "not yet integrated",
+      "evidence": [],
+      "limitations": [
+        "Requires an explicitly connected device or user-provided test evidence."
+      ]
+    },
+    {
+      "id": "github.actions_execution_evidence",
+      "category": "ci",
+      "status": "blocked",
+      "capability": "Retrieve executed workflow step summaries and job logs sufficient to diagnose source-level CI failures.",
+      "execution": "connected_integration",
+      "cost": "zero_additional_cost_assumed",
+      "network": true,
+      "external_code_transfer": false,
+      "source": "GitHub Actions jobs and logs API through connected integration",
+      "evidence": [
+        "Job metadata for runs 48998979088 and 48998981705 returned runner_id=0, empty runner_name and empty steps.",
+        "Job log endpoint returned BlobNotFound for the inspected jobs.",
+        "PR #93 head run 49000264914 ended failure; job 150715049989 exposed no step summaries and its log download returned BlobNotFound. This is insufficient evidence to attribute the failure to source code or runner allocation.",
+        "PR #93 head commit 17ff6c48dc28c1dbbf97cce841ebf0bb687ee7ad triggered run 49000356156 for the skill-catalog workflow; job 150715352105 completed failure with empty step summaries, and log retrieval was unavailable. The separate controller workflow run 49000356206/job 150715352206 also completed failure with empty step summaries. Neither result provides runner identity or source-level diagnostics.",
+        "PR #94 head commit e8f479c60a37cf71c84d0590353b240d499af855 triggered push run 49000829859; job 150716938082 completed failure, step summary was empty, and log download returned BlobNotFound. Failure cause is indeterminate.",
+        "PR #95 head commit c0a3694b6f12e463e843688af9992b6f1aea396b triggered push run 49001389641; job 150718733184 completed failure, step summary was empty, and log download returned BlobNotFound. Failure cause is indeterminate."
+      ],
+      "limitations": [
+        "No runner was allocated in the inspected runs; source-level test and build failures cannot be determined until jobs execute and expose logs.",
+        "A completed failure with no step summaries and unavailable logs does not establish whether the cause is runner allocation, workflow initialization, or source code.",
+        "Runs 49000356156 and 49000356206 are classified as insufficient evidence; available metadata does not expose runner identity or executed steps.",
+        "Recent PR #94 and PR #95 runs also expose no steps or downloadable logs; do not attribute these failures to source code or runner allocation without further evidence."
+      ]
+    },
+    {
+      "id": "factory.actions_job_classification",
+      "category": "factory",
+      "status": "evaluated",
+      "capability": "Classify Actions job evidence as runner waiting, runner not allocated, insufficient evidence, step failure or pass without treating empty steps as success.",
+      "execution": "repository_code",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "factory/scripts/classify_actions_job.py",
+      "evidence": [
+        "Implementation and eight scenario cases reviewed; equivalent classifier simulation passed eight scenarios in the current analysis runtime."
+      ],
+      "limitations": [
+        "The committed Python module and its unittest file still require execution in a verified runner or local Python environment."
+      ]
+    },
+    {
+      "id": "factory.task_profile_dispatcher",
+      "category": "factory",
+      "status": "evaluated",
+      "capability": "Map a constrained task type to a declarative agent profile and required skills without executing it.",
+      "execution": "repository_code",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "factory/scripts/dispatch_task.py",
+      "evidence": [
+        "Implementation and eight unit-test scenarios added to the repository; CI execution remains blocked by runner allocation."
+      ],
+      "limitations": [
+        "Returns plan_only_not_executable for current not_connected profiles. Does not invoke models, tools, sandboxes, GitHub actions, or patches."
+      ]
+    },
+    {
+      "id": "factory.task_controller",
+      "category": "factory",
+      "status": "evaluated",
+      "capability": "Validate multi-task plans, dependencies and cycles, order tasks deterministically, and route tasks through the declarative profile dispatcher.",
+      "execution": "repository_code",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "factory/scripts/task_controller.py",
+      "evidence": [
+        "Controller implementation and thirteen unit-test scenarios committed; CI execution is pending a verified runner."
+      ],
+      "limitations": [
+        "Planning only; does not execute agents, invoke APIs, create sandboxes, access GitHub, or apply patches.",
+        "All current agent profiles remain not_connected; plan output is explicitly non-executable."
+      ]
+    },
+    {
+      "id": "factory.read_only_worker",
+      "category": "factory",
+      "status": "evaluated",
+      "capability": "Run allowlisted, deterministic, read-only diagnostics for the fixed factory catalog and profiles, or classify supplied Actions job metadata.",
+      "execution": "repository_code",
+      "cost": "zero",
+      "network": false,
+      "external_code_transfer": false,
+      "source": "factory/scripts/read_only_worker.py",
+      "evidence": [
+        "Worker and nine baseline contract tests added in PR #94.",
+        "Strict JSON parser rejects duplicate keys at any nesting level and limits requests to 1 MiB; three additional negative tests added in PR #95.",
+        "PR #94 run 49000829859 and PR #95 run 49001389641 both ended failure with empty step summaries and unavailable logs; no successful test execution is verified."
+      ],
+      "limitations": [
+        "Read-only diagnostic adapter only; it is not a process sandbox, isolated runtime, agent executor, or patch applier.",
+        "Committed tests have not been verified in CI or a local Python runtime with recorded exit code and logs.",
+        "Does not invoke models, external APIs, GitHub writes, subprocesses, shell commands, or network access."
+      ]
+    }
+  ]
+}
