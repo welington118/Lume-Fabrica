@@ -1,0 +1,12 @@
+<Window x:Class="Lume.Windows.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Lume App" Height="420" Width="720"
+        MinHeight="320" MinWidth="480">
+    <Grid Margin="24">
+        <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="Lume App" FontSize="28" FontWeight="SemiBold" />
+            <TextBlock Text="Windows desktop starter" Margin="0,8,0,0" />
+        </StackPanel>
+    </Grid>
+</Window>
