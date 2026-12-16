@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.lume-fabrica/
+dashboard.html
+*.db
+*.apk
+*.aab
+.env
+.env.*
+!.env.example
+local.properties

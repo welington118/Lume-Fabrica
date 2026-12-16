@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lume-fabrica"
+version = "0.1.0"
+description = "Fábrica autônoma de desenvolvimento de aplicativos Android"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+lume-fabrica = "lume_fabrica.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
