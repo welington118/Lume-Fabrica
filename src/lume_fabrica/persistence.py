@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from collections.abc import Iterator
 
 from .models import Task, TaskStatus
 
@@ -16,7 +18,7 @@ class SQLiteTaskStore:
         self.database = str(database)
         if self.database != ":memory:":
             Path(self.database).parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
+        with self._connection() as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -45,6 +47,15 @@ class SQLiteTaskStore:
         connection = sqlite3.connect(self.database, timeout=10)
         connection.row_factory = sqlite3.Row
         return connection
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def save_task(self, task: Task) -> None:
         with self._connect() as connection:
