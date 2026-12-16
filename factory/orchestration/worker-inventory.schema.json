@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lume.factory/schemas/worker-inventory-v1.json",
+  "title": "Lume Worker Read-only Inventory",
+  "type": "object",
+  "required": ["schema_version", "inventory_type", "observed_at", "host", "tools", "sdk_environment_presence", "network_contacted", "commands_executed", "secrets_collected", "worker_identity", "limitations"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "inventory_type": {"const": "LOCAL_READ_ONLY_PREFLIGHT"},
+    "observed_at": {"type": "string", "format": "date-time"},
+    "host": {
+      "type": "object",
+      "required": ["system", "release", "machine", "python", "logical_cpu_count", "memory_bytes"],
+      "properties": {
+        "system": {"type": "string"},
+        "release": {"type": "string"},
+        "machine": {"type": "string"},
+        "python": {"type": "string"},
+        "logical_cpu_count": {"type": ["integer", "null"], "minimum": 1},
+        "memory_bytes": {"type": ["integer", "null"], "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "tools": {"type": "object", "additionalProperties": {"type": "object", "required": ["available"], "properties": {"available": {"type": "boolean"}}, "additionalProperties": false}},
+    "sdk_environment_presence": {"type": "object", "additionalProperties": {"type": "boolean"}},
+    "network_contacted": {"const": false},
+    "commands_executed": {"const": false},
+    "secrets_collected": {"const": false},
+    "worker_identity": {"type": "null"},
+    "limitations": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+  },
+  "additionalProperties": false
+}

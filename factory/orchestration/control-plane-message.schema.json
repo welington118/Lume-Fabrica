@@ -1,0 +1,30 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://lume.factory/schemas/control-plane-message-v1.json",
+  "title":"Lume Factory control-plane protocol message",
+  "type":"object",
+  "required":["schema_version","message_id","message_type","principal_id","worker_id","issued_at","expires_at","correlation_id","nonce","payload","auth"],
+  "properties":{
+    "schema_version":{"const":1},
+    "message_id":{"type":"string","format":"uuid"},
+    "message_type":{"enum":["REGISTER_REQUEST","HEARTBEAT","CAPABILITY_REPORT","LEASE_REQUEST","LEASE_OFFER","LEASE_ACCEPT","TASK_RESULT","QUARANTINE_NOTICE","REVOCATION_NOTICE"]},
+    "principal_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+    "worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+    "issued_at":{"type":"string","format":"date-time"},
+    "expires_at":{"type":"string","format":"date-time"},
+    "correlation_id":{"type":"string","format":"uuid"},
+    "nonce":{"type":"string","pattern":"^[A-Za-z0-9_-]{32,256}$"},
+    "payload":{"type":"object","maxProperties":32},
+    "auth":{
+      "type":"object",
+      "required":["algorithm","key_fingerprint_sha256","signature"],
+      "properties":{
+        "algorithm":{"const":"Ed25519"},
+        "key_fingerprint_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "signature":{"type":"string","minLength":80,"maxLength":128}
+      },
+      "additionalProperties":false
+    }
+  },
+  "additionalProperties":false
+}

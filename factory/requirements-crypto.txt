@@ -1,0 +1,2 @@
+# Audited Ed25519 implementation used by the offline identity challenge verifier.
+cryptography==46.0.3

@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "checked_at": "2026-12-12",
+  "sources": [
+    {
+      "id": "microsoft-windows-sdk",
+      "vendor": "Microsoft",
+      "platform": "windows",
+      "url": "https://learn.microsoft.com/en-us/windows/apps/windows-sdk/downloads",
+      "kind": "sdk_downloads",
+      "authority": "official"
+    },
+    {
+      "id": "microsoft-windows-app-sdk-support",
+      "vendor": "Microsoft",
+      "platform": "windows",
+      "url": "https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/support",
+      "kind": "os_lifecycle_and_sdk_compatibility",
+      "authority": "official"
+    },
+    {
+      "id": "android-sdk-platforms",
+      "vendor": "Google Android",
+      "platform": "android",
+      "url": "https://developer.android.com/tools/releases/platforms",
+      "kind": "sdk_platform_releases",
+      "authority": "official"
+    },
+    {
+      "id": "wear-os-sdk-releases",
+      "vendor": "Google Android",
+      "platform": "wear-os",
+      "url": "https://developer.android.com/wear/releases/",
+      "kind": "wearable_sdk_releases",
+      "authority": "official"
+    },
+    {
+      "id": "apple-xcode-system-requirements",
+      "vendor": "Apple",
+      "platform": "apple-platforms",
+      "url": "https://developer.apple.com/xcode/system-requirements/",
+      "kind": "toolchain_os_sdk_compatibility",
+      "authority": "official"
+    },
+    {
+      "id": "apple-xcode-release-notes",
+      "vendor": "Apple",
+      "platform": "apple-platforms",
+      "url": "https://developer.apple.com/documentation/xcode-release-notes",
+      "kind": "toolchain_release_notes",
+      "authority": "official"
+    },
+    {
+      "id": "lg-webos-sdk-release-notes",
+      "vendor": "LG",
+      "platform": "webos-tv",
+      "url": "https://webostv.developer.lge.com/develop/tools/sdk-release-notes",
+      "kind": "tv_sdk_releases",
+      "authority": "official"
+    },
+    {
+      "id": "lg-webos-sdk-compatibility",
+      "vendor": "LG",
+      "platform": "webos-tv",
+      "url": "https://webostv.developer.lge.com/develop/tools/sdk-introduction",
+      "kind": "sdk_tool_compatibility",
+      "authority": "official"
+    },
+    {
+      "id": "samsung-smart-tv-specifications",
+      "vendor": "Samsung",
+      "platform": "tizen-tv",
+      "url": "https://developer.samsung.com/smarttv/develop/specifications/general-specifications.html",
+      "kind": "tv_os_version_and_device_matrix",
+      "authority": "official"
+    },
+    {
+      "id": "samsung-tv-release-history",
+      "vendor": "Samsung",
+      "platform": "tizen-tv",
+      "url": "https://developer.samsung.com/smarttv/develop/tools/tv-extension/release-history.html",
+      "kind": "tv_sdk_release_history",
+      "authority": "official"
+    },
+    {
+      "id": "amazon-vega-2-ga",
+      "vendor": "Amazon",
+      "platform": "fire-tv-vega",
+      "url": "https://developer.amazon.com/apps-and-games/blogs/2026/10/vega-2-0-sdk-launch",
+      "kind": "fire_tv_platform_sdk_release",
+      "authority": "official"
+    },
+    {
+      "id": "ubuntu-release-lifecycle",
+      "vendor": "Canonical Ubuntu",
+      "platform": "ubuntu",
+      "url": "https://ubuntu.com/project/docs/release-team/list-of-releases/",
+      "kind": "distribution_versions_and_lifecycle",
+      "authority": "official"
+    },
+    {
+      "id": "debian-release-lifecycle",
+      "vendor": "Debian Project",
+      "platform": "debian",
+      "url": "https://www.debian.org/releases/",
+      "kind": "distribution_versions_and_lifecycle",
+      "authority": "official"
+    }
+  ]
+}

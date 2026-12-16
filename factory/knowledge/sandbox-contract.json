@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "capability": "factory.sandbox_execution",
+  "runtime_status": "blocked",
+  "execution_enabled": false,
+  "contract_only": true,
+  "required_isolation": {
+    "network": false,
+    "secrets": false,
+    "production_credentials": false,
+    "host_mounts": false,
+    "docker_socket": false,
+    "privileged": false,
+    "run_as_root": false,
+    "read_only_root_filesystem": true,
+    "ephemeral_workspace": true,
+    "process_group_kill_on_timeout": true,
+    "seccomp_or_stronger": true,
+    "apparmor_or_equivalent": true
+  },
+  "resource_limits": {
+    "cpu_count_max": 2,
+    "memory_mb_max": 2048,
+    "pids_max": 128,
+    "timeout_seconds_max": 900,
+    "workspace_mb_max": 1024
+  },
+  "filesystem": {
+    "writable_paths_source": "task_allowlist_intersection",
+    "reject_symlink_escape": true,
+    "reject_absolute_paths": true,
+    "reject_parent_traversal": true,
+    "discard_workspace_after_run": true
+  },
+  "execution": {
+    "allowlisted_profiles_only": true,
+    "untrusted_inputs_are_data": true,
+    "shell_interpolation_of_untrusted_values": false,
+    "network_egress_default": "deny",
+    "inherit_environment": false,
+    "inherit_host_credentials": false
+  },
+  "evidence": {
+    "record_runtime_and_image_digest": true,
+    "record_policy_digest": true,
+    "record_task_and_base_commit": true,
+    "record_changed_path_list": true,
+    "record_test_exit_codes": true,
+    "record_output_sha256": true,
+    "reject_missing_or_incomplete_evidence": true
+  },
+  "promotion_gates": [
+    "runtime_binary_and_version_pinned",
+    "image_or_environment_digest_pinned",
+    "license_and_transitive_dependencies_reviewed",
+    "network_denial_test_passed",
+    "secret_absence_test_passed",
+    "host_mount_and_socket_absence_test_passed",
+    "privilege_and_root_restriction_test_passed",
+    "cpu_memory_pid_and_timeout_limits_tested",
+    "filesystem_escape_tests_passed",
+    "workspace_cleanup_test_passed",
+    "independent_security_review_passed",
+    "reproducible_smoke_test_passed"
+  ],
+  "limitations": [
+    "This file is a declarative security contract, not a sandbox implementation.",
+    "No container runtime, namespace, seccomp, AppArmor, cgroup, or filesystem isolation is started or verified by this contract.",
+    "Execution remains disabled until every promotion gate has reproducible evidence."
+  ]
+}

@@ -1,0 +1,116 @@
+schema_version: 1
+updated_at: "2026-12-12"
+policy:
+  require_upstream_repository: true
+  require_license_review: true
+  require_maintenance_review: true
+  require_version_pinning: true
+  no_unreviewed_runtime_dependencies: true
+  statuses: [candidate, evaluated, pilot, approved, rejected, blocked]
+
+tools:
+  - id: openhands
+    category: coding_agent_orchestrator
+    repository: https://github.com/OpenHands/OpenHands
+    license: MIT
+    role: isolated_agent_orchestration
+    status: candidate
+    notes: "Host/VM dedicado e sandbox verificado são pré-requisitos; não conectar ao repositório de produção com write."
+  - id: artemis
+    category: android_agent_testing
+    repository: https://github.com/google/artemis
+    license: Apache-2.0
+    role: natural_language_android_exploration
+    status: candidate
+    notes: "POC apenas em AVD descartável e pacote DEV."
+  - id: maestro
+    category: android_ui_testing
+    repository: https://github.com/mobile-dev-inc/Maestro
+    license: Apache-2.0
+    role: deterministic_ui_regression
+    status: pilot
+    notes: "Fluxos YAML versionados; validar CLI e flows no emulador antes de aprovação."
+  - id: appium
+    category: mobile_ui_testing
+    repository: https://github.com/appium/appium
+    license: Apache-2.0
+    role: cross_platform_device_automation
+    status: candidate
+    notes: "Alternativa para cenários que exijam WebDriver; não duplicar Maestro sem caso de uso."
+  - id: uiautomator2
+    category: android_ui_automation
+    repository: https://github.com/openatx/uiautomator2
+    license: MIT
+    role: android_device_control
+    status: candidate
+    notes: "Ferramenta de host; não incluir no APK."
+  - id: mobly
+    category: android_device_testing
+    repository: https://github.com/google/mobly
+    license: Apache-2.0
+    role: multi_device_and_system_testing
+    status: candidate
+    notes: "Usar para cenários multi-dispositivo ou integração de sistema."
+  - id: droidbot
+    category: android_exploratory_testing
+    repository: https://github.com/honeynet/droidbot
+    license: MIT
+    role: model_guided_event_exploration
+    status: candidate
+    notes: "Exploração complementar; avaliar compatibilidade com versões Android atuais."
+  - id: detekt
+    category: kotlin_static_analysis
+    repository: https://github.com/detekt/detekt
+    license: Apache-2.0
+    role: kotlin_quality
+    status: candidate
+    notes: "Fixar versão compatível com Kotlin/AGP do projeto."
+  - id: ktlint
+    category: kotlin_formatting
+    repository: https://github.com/pinterest/ktlint
+    license: MIT
+    role: kotlin_format_and_lint
+    status: candidate
+    notes: "Começar em modo relatório; evitar reformatar grandes arquivos automaticamente."
+  - id: mobsf
+    category: mobile_security
+    repository: https://github.com/MobSF/Mobile-Security-Framework-MobSF
+    license: GPL-3.0
+    role: apk_and_source_security_analysis
+    status: candidate
+    notes: "Ferramenta externa; revisar licença e isolamento de uploads/artefatos."
+  - id: fdroidserver
+    category: reproducible_distribution
+    repository: https://gitlab.com/fdroid/fdroidserver
+    license: AGPL-3.0
+    role: source_build_and_repository_management
+    status: candidate
+    notes: "Somente para apps e dependências compatíveis com política F-Droid; não é gerador."
+  - id: renovate
+    category: dependency_maintenance
+    repository: https://github.com/renovatebot/renovate
+    license: AGPL-3.0
+    role: dependency_update_proposals
+    status: candidate
+    notes: "Atualizações em PR isolado; nunca merge automático."
+  - id: syft
+    category: sbom
+    repository: https://github.com/anchore/syft
+    license: Apache-2.0
+    role: software_bill_of_materials
+    status: candidate
+    notes: "Gerar inventário de componentes para cada artefato."
+  - id: trivy
+    category: security_scanning
+    repository: https://github.com/aquasecurity/trivy
+    license: Apache-2.0
+    role: dependency_and_container_scanning
+    status: candidate
+    notes: "Fixar versão e revisar falsos positivos antes de gates bloqueantes."
+  - id: factory_reference_list
+    category: architecture_reference
+    repository: https://github.com/addyosmani/factory
+    license: verify_upstream
+    role: repository_factory_patterns
+    status: candidate
+    notes: "Referência de organização de backlog, agentes e Draft PR; verificar licença upstream antes de reutilizar código."

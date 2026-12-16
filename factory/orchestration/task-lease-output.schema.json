@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lume.factory/schemas/task-lease-output-v1.json",
+  "title": "Lume Factory task lease result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "lease_id", "task_id", "worker_id", "state", "fencing_token", "issued_at", "expires_at", "resource_keys", "request_sha256", "worker_contacted", "task_dispatched", "code_executed", "merge_or_release"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "lease_id": {"type": "string", "format": "uuid"},
+    "task_id": {"type": "string", "format": "uuid"},
+    "worker_id": {"type": "string"},
+    "state": {"enum": ["OFFERED", "ACCEPTED", "ACTIVE", "COMPLETED", "EXPIRED", "REVOKED", "FAILED"]},
+    "fencing_token": {"type": "integer", "minimum": 1},
+    "issued_at": {"type": "string", "format": "date-time"},
+    "expires_at": {"type": "string", "format": "date-time"},
+    "resource_keys": {"type": "array", "items": {"type": "string"}},
+    "request_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "worker_contacted": {"const": false},
+    "task_dispatched": {"const": false},
+    "code_executed": {"const": false},
+    "merge_or_release": {"const": false}
+  }
+}

@@ -1,0 +1,37 @@
+schema_version: 1
+pipeline_id: wearable-app-v1
+platforms: [smartwatch, smart-band]
+inputs:
+  required: [project_manifest, product_spec, target_manufacturer, exact_device_models]
+  optional: [companion_phone_platform, vendor_sdk_documentation]
+phases:
+  - id: capability_and_sdk_discovery
+    outputs: [official_sdk_evidence, supported_api_matrix, installability_decision]
+    gate: public_supported_sdk_or_companion_route_is_verified
+  - id: privacy_and_power_design
+    outputs: [data_flow, permission_matrix, battery_budget, offline_behavior]
+    gate: data_collection_and_power_cost_are_reviewed
+  - id: implementation
+    outputs: [source_diff, companion_app_diff]
+    gate: platform_boundaries_are_respected
+  - id: quality_and_build
+    outputs: [static_report, unit_test_report, build_report, artifact_hashes]
+    gate: supported_toolchain_checks_pass
+  - id: device_validation
+    outputs: [pairing_report, sensor_report, notification_report, runtime_logs]
+    gate: exact_declared_device_or_emulator_validates
+  - id: security_and_licenses
+    outputs: [security_report, sbom, license_report]
+    gate: no_unreviewed_critical_findings
+  - id: delivery
+    outputs: [draft_pull_request, evidence_index, compatibility_statement]
+    gate: draft_pr_only
+failure_policy:
+  preserve_logs: true
+  no_sdk_means_blocked: true
+  no_device_means_blocked: true
+  do_not_claim_generic_band_installability: true
+  allow_firmware_modification: false
+  allow_production_signing: false
+  allow_store_submission: false
+  allow_merge: false

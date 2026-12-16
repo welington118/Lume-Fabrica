@@ -1,0 +1,101 @@
+schema_version: 2
+coverage_policy:
+  objective: "Cover commercially deployed operating-system families and their discoverable versions, subject to official SDK, licensing, hardware and distribution support."
+  version_tracks: [current_stable, previous_supported, legacy_still_deployed, preview_opt_in]
+  discovery: "Refresh version inventory from official vendor documentation and SDK metadata; never infer support from marketing names."
+  support_levels: [BUILD_AND_RUNTIME_TESTED, BUILD_TESTED, STATIC_ONLY, COMPANION_OR_WEB_ONLY, UNSUPPORTED, BLOCKED_NO_SDK, BLOCKED_NO_DEVICE]
+  rules:
+    - "Do not claim every historical release is supported. Include a version only when the toolchain and vendor policy permit it."
+    - "Every product manifest declares minimum and maximum OS versions, device models, CPU architectures and required capabilities."
+    - "Keep current stable and previous vendor-supported versions in the default test lane; legacy versions require an explicit compatibility profile."
+    - "Preview and beta OS versions are opt-in and never block stable releases unless explicitly requested."
+    - "A vendor OS fork or skin is not assumed equivalent to upstream Android or Linux."
+    - "If an SDK, store channel, signing entitlement, emulator or device is unavailable, report BLOCKED rather than PASSED."
+    - "Re-check version support and SDK compatibility on each scheduled catalog refresh."
+platform_matrix:
+  - id: windows-desktop
+    targets: [windows-client, windows-arm64, windows-x64, windows-10, windows-11]
+    package_formats: [msix, exe, msi, portable]
+    candidate_stacks: [dotnet-wpf, dotnet-winui, qt, flutter, tauri]
+    required_validation: [version_discovery, architecture_check, static_analysis, unit_tests, build, installer_validation, runtime_smoke, security, license_sbom]
+    notes: "Inventory Windows client editions and supported releases from Microsoft lifecycle data; do not assume every Windows 10/11 edition has the same lifecycle."
+  - id: macos-desktop
+    targets: [macos-apple-silicon, macos-intel, macos]
+    package_formats: [app, dmg, pkg, app_store]
+    candidate_stacks: [swift-swiftui, appkit, qt, flutter, tauri]
+    required_validation: [version_discovery, architecture_check, static_analysis, unit_tests, build, signing_entitlement_review, runtime_smoke, security, license_sbom]
+    notes: "Use Apple SDK/Xcode availability and Apple security policy to determine supported macOS releases. Build/signing requires eligible macOS infrastructure."
+  - id: linux-desktop
+    targets: [ubuntu, debian, fedora, arch, opensuse, linux-mint, elementary-os, pop-os, zorin-os]
+    package_formats: [appimage, flatpak, snap, deb, rpm, pacman]
+    candidate_stacks: [qt, gtk, flutter, tauri, electron]
+    required_validation: [distro_version_discovery, architecture_check, static_analysis, unit_tests, build, package_validation, runtime_smoke, security, license_sbom]
+    notes: "Maintain distribution/version profiles and libc/desktop-environment constraints; derivative distributions are not automatically equivalent."
+  - id: chromeos
+    targets: [chromeos, chromeos-linux-container, chromeos-android-runtime]
+    package_formats: [web_app, android_package, linux_package]
+    candidate_stacks: [web, android-native-kotlin, linux-desktop]
+    required_validation: [device_capability_check, runtime_channel_check, build, runtime_smoke, security, license_sbom]
+    notes: "Choose the actual ChromeOS execution surface; Android and Linux container availability varies by device and policy."
+  - id: android-mobile
+    targets: [android-phone, android-tablet, android-foldable, android-aosp, android-oem-variants]
+    package_formats: [apk, aab]
+    candidate_stacks: [android-native-kotlin, flutter, react-native]
+    required_validation: [api_level_matrix, cdd_compatibility, architecture_check, static_analysis, unit_tests, build, emulator, device_matrix, ui_regression, security, license_sbom]
+    notes: "Track Android API levels and OEM behavior separately. A manufacturer skin is not a separate Android SDK, but device-specific behavior must be tested."
+  - id: ios-ipados
+    targets: [ios, ipados, iphone, ipad]
+    package_formats: [ipa, app_store]
+    candidate_stacks: [swift-swiftui, uikit, flutter, react-native]
+    required_validation: [xcode_sdk_matrix, device_architecture, static_analysis, unit_tests, build, simulator_or_device, signing_entitlement_review, privacy_security, license_sbom]
+    notes: "Apple builds, signing, simulator and store delivery require macOS/Xcode and eligible Apple developer resources."
+  - id: smartwatch
+    targets: [wear-os, watchos, garmin-connect-iq, fitbit-platform, zepp-os, huawei-wearable-platform, vendor-proprietary]
+    package_formats: [wearable-package, vendor-defined]
+    candidate_stacks: [wear-os-native, watchos-native, garmin-sdk, zepp-sdk, vendor-sdk, companion-app]
+    required_validation: [official_sdk_matrix, model_version_matrix, static_analysis, unit_tests, build, emulator_or_device, pairing, power_review, privacy_security, license_sbom]
+    notes: "A phone app is not a watch app. Each vendor requires its own official SDK, supported device list and distribution route."
+  - id: smart-band
+    targets: [mi-band, amazfit-band, huawei-band, fitbit-band, garmin-band, vendor-proprietary]
+    package_formats: [vendor-defined, companion-app]
+    candidate_stacks: [vendor-sdk, companion-app, supported_api_integration]
+    required_validation: [vendor_sdk_verification, api_capability_check, pairing, exact_model_validation, privacy_security, license_sbom]
+    notes: "No generic installable band package. If vendor does not expose an official public app SDK and deployment path, support only an authorized phone companion or API integration."
+  - id: smart-tv-android
+    targets: [android-tv, google-tv, operator-android-tv]
+    package_formats: [apk, aab, tv_store_package]
+    candidate_stacks: [android-tv-native, web]
+    required_validation: [android_api_matrix, tv_quality_requirements, dpad_navigation, focus_accessibility, build, emulator_or_device, security, license_sbom]
+    notes: "TV launcher and phone/tablet UX are separate. Test D-pad, remote, focus, overscan/safe areas and TV-specific store eligibility."
+  - id: smart-tv-samsung
+    targets: [tizen-tv]
+    package_formats: [wgt]
+    candidate_stacks: [tizen-tv-web, tizen-tv-native-where-supported]
+    required_validation: [tizen_version_matrix, web_engine_matrix, remote_navigation, emulator_or_device, store_constraints, security, license_sbom]
+    notes: "Samsung TV model/year determines Tizen capabilities; verify SDK and API compatibility for each target."
+  - id: smart-tv-lg
+    targets: [webos-tv]
+    package_formats: [ipk]
+    candidate_stacks: [webos-web-app]
+    required_validation: [webos_version_matrix, web_engine_matrix, remote_navigation, simulator_or_device, store_constraints, security, license_sbom]
+    notes: "Use official webOS CLI/Studio and match simulator/device versions."
+  - id: smart-tv-apple
+    targets: [tvos, apple-tv]
+    package_formats: [ipa, app_store]
+    candidate_stacks: [tvos-swift-swiftui, tvml-where-supported]
+    required_validation: [xcode_sdk_matrix, remote_focus_navigation, simulator_or_device, signing_entitlement_review, privacy_security, license_sbom]
+    notes: "Requires Apple SDK/Xcode and eligible macOS build infrastructure."
+  - id: smart-tv-streaming
+    targets: [fire-tv, fire-os, fire-tv-vega, roku-os, vidaa, titan-os, whale-os, other-vendor-tv]
+    package_formats: [vendor-defined, web_app, channel_package]
+    candidate_stacks: [vendor-sdk, web-app, companion-app]
+    required_validation: [official_sdk_matrix, device_model_matrix, remote_navigation, build, simulator_or_device, store_constraints, security, license_sbom]
+    notes: "Each vendor platform is a separate target. Vega OS is distinct from Android-based Fire OS; do not infer compatibility from Android TV, Linux or browser support."
+project_rules:
+  - "Every project declares one primary target and explicit secondary targets."
+  - "Every target version receives its own support level and evidence record."
+  - "Shared business logic is allowed only through reviewed, platform-neutral modules."
+  - "UI, lifecycle, permissions, storage, notifications and device APIs remain platform-specific."
+  - "Never reuse application IDs, signing keys, credentials or release artifacts across unrelated products."
+  - "A missing device, SDK, license, entitlement or runner is BLOCKED, not PASSED."
+  - "No automatic publication, production signing, protected-branch merge or store submission."

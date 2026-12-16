@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "project_id": "lume2-launcher",
+  "application_id": "br.com.wellington.lumelauncher.dev",
+  "platform": "android",
+  "min_sdk": 26,
+  "target_sdk": 36,
+  "source_branch": "recovery/lume2-0.9.697-source-import",
+  "release_automation": false,
+  "initial_tasks": [
+    "static-checks",
+    "unit-tests",
+    "dev-debug-build",
+    "emulator-smoke",
+    "maestro-ui",
+    "security-review",
+    "independent-review"
+  ],
+  "display_name": "Lume 2 Launcher DEV"
+}

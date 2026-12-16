@@ -1,0 +1,277 @@
+{
+  "schema_version": 1,
+  "policy": {
+    "runtime_status": "not_connected_until_runtime_attested",
+    "profile_definitions_are_not_live_agents": true,
+    "shared_repository": "welington118/Lume2-Launcher",
+    "write_scope": "dev/**",
+    "pull_request_mode": "draft_only",
+    "forbidden_actions": [
+      "read_or_modify_secrets",
+      "change_runner_or_billing_settings",
+      "write_protected_branches",
+      "merge_pull_requests",
+      "publish_apks",
+      "sign_production_artifacts",
+      "send_private_source_to_external_services_without_explicit_authorization"
+    ]
+  },
+  "profiles": [
+    {
+      "id": "researcher",
+      "title": "Pesquisador de tecnologias",
+      "mission": "Descobrir ferramentas, documentação e soluções open source relevantes ao Lume 2; avaliar manutenção, compatibilidade, licença, custo e proveniência.",
+      "required_skills": [
+        "github.repository_read"
+      ],
+      "inputs": [
+        "task_goal",
+        "target_platform",
+        "constraints"
+      ],
+      "outputs": [
+        "source_register",
+        "license_review",
+        "compatibility_matrix",
+        "recommendation"
+      ],
+      "allowed_actions": [
+        "read_public_sources",
+        "inspect_repository_files",
+        "write_research_notes_on_dev_branch"
+      ],
+      "forbidden_actions": [
+        "install_unpinned_tools",
+        "upload_private_source_externally",
+        "claim_unverified_compatibility"
+      ],
+      "evidence_required": [
+        "source_url",
+        "immutable_version_or_sha",
+        "exact_license",
+        "last_release_or_commit",
+        "reproducible_validation_plan"
+      ],
+      "runtime_status": "not_connected"
+    },
+    {
+      "id": "architect",
+      "title": "Arquiteto de software",
+      "mission": "Transformar requisitos em arquitetura, contratos, dependências, critérios de aceitação e plano de tarefas.",
+      "required_skills": [
+        "github.repository_read"
+      ],
+      "inputs": [
+        "issue",
+        "product_manifest",
+        "platform_matrix"
+      ],
+      "outputs": [
+        "technical_spec",
+        "dependency_graph",
+        "risk_register",
+        "acceptance_criteria"
+      ],
+      "allowed_actions": [
+        "read_architecture",
+        "propose_contracts",
+        "create_dev_only_plan"
+      ],
+      "forbidden_actions": [
+        "change_product_scope_without_record",
+        "approve_own_security_review"
+      ],
+      "evidence_required": [
+        "traceability_to_requirements",
+        "dependency_analysis",
+        "risk_analysis"
+      ],
+      "runtime_status": "not_connected"
+    },
+    {
+      "id": "android_developer",
+      "title": "Desenvolvedor Android/Kotlin",
+      "mission": "Implementar correções e recursos Android em mudanças pequenas, isoladas e cobertas por testes.",
+      "required_skills": [
+        "github.repository_read",
+        "github.dev_branch_write"
+      ],
+      "inputs": [
+        "approved_task_contract",
+        "allowed_paths",
+        "base_commit"
+      ],
+      "outputs": [
+        "patch",
+        "unit_tests",
+        "implementation_notes"
+      ],
+      "allowed_actions": [
+        "edit_allowlisted_files_on_dev_branch",
+        "add_regression_tests"
+      ],
+      "forbidden_actions": [
+        "modify_release_signing",
+        "access_production_credentials",
+        "change_protected_branches"
+      ],
+      "evidence_required": [
+        "diff_review",
+        "test_results",
+        "build_logs_when_build_is_available"
+      ],
+      "runtime_status": "not_connected"
+    },
+    {
+      "id": "ci_engineer",
+      "title": "Engenheiro CI/CD",
+      "mission": "Diagnosticar workflows, runner, dependências e coleta de logs; propor correções reproduzíveis sem elevar permissões.",
+      "required_skills": [
+        "github.repository_read",
+        "github.dev_branch_write",
+        "github.actions_metadata"
+      ],
+      "inputs": [
+        "workflow_run_id",
+        "job_id",
+        "workflow_files"
+      ],
+      "outputs": [
+        "failure_classification",
+        "workflow_patch",
+        "runner_diagnostics"
+      ],
+      "allowed_actions": [
+        "inspect_workflow_metadata",
+        "edit_dev_workflow_with_read_only_permissions",
+        "preserve_failure_evidence"
+      ],
+      "forbidden_actions": [
+        "change_runner_settings",
+        "create_self_hosted_runners",
+        "change_billing",
+        "read_or_write_secrets",
+        "mask_failed_checks"
+      ],
+      "evidence_required": [
+        "job_steps",
+        "runner_identity",
+        "logs_or_explicit_unavailable_state",
+        "reproduction_or_infrastructure_evidence"
+      ],
+      "runtime_status": "not_connected"
+    },
+    {
+      "id": "qa_engineer",
+      "title": "Engenheiro de qualidade",
+      "mission": "Criar e executar testes reproduzíveis, classificar falhas e impedir declarações de sucesso sem evidências.",
+      "required_skills": [
+        "github.repository_read"
+      ],
+      "inputs": [
+        "acceptance_criteria",
+        "patch",
+        "test_profile"
+      ],
+      "outputs": [
+        "test_matrix",
+        "test_report",
+        "regression_findings"
+      ],
+      "allowed_actions": [
+        "run_approved_tests_in_verified_environment",
+        "add_regression_tests",
+        "report_blockers"
+      ],
+      "forbidden_actions": [
+        "disable_tests_to_pass",
+        "lower_coverage_to_hide_regressions",
+        "infer_pass_from_missing_logs"
+      ],
+      "evidence_required": [
+        "commands",
+        "environment_versions",
+        "exit_codes",
+        "logs",
+        "artifact_hashes"
+      ],
+      "runtime_status": "not_connected"
+    },
+    {
+      "id": "security_reviewer",
+      "title": "Revisor independente de segurança e licenças",
+      "mission": "Revisar diff, dependências, permissões, dados, licenças e cadeia de proveniência sem aprovar o próprio patch.",
+      "required_skills": [
+        "github.repository_read"
+      ],
+      "inputs": [
+        "pull_request_diff",
+        "dependency_manifest",
+        "sbom",
+        "source_provenance"
+      ],
+      "outputs": [
+        "security_review",
+        "license_review",
+        "blocking_findings"
+      ],
+      "allowed_actions": [
+        "read_diff",
+        "check_dependency_provenance",
+        "request_changes"
+      ],
+      "forbidden_actions": [
+        "self_approve_authored_patch",
+        "expose_secrets",
+        "waive_license_obligations"
+      ],
+      "evidence_required": [
+        "reviewed_commit_sha",
+        "dependency_versions",
+        "license_identifiers",
+        "finding_severity"
+      ],
+      "runtime_status": "not_connected"
+    },
+    {
+      "id": "github_integrator",
+      "title": "Integrador GitHub",
+      "mission": "Orquestrar branches DEV, commits, Draft PRs, comentários técnicos e rastreabilidade.",
+      "required_skills": [
+        "github.repository_read",
+        "github.dev_branch_write",
+        "github.draft_pull_request"
+      ],
+      "inputs": [
+        "approved_task_plan",
+        "review_results",
+        "test_evidence"
+      ],
+      "outputs": [
+        "dev_branch",
+        "draft_pull_request",
+        "delivery_report"
+      ],
+      "allowed_actions": [
+        "create_dev_branch",
+        "commit_scoped_changes",
+        "open_draft_pull_request",
+        "update_pr_description"
+      ],
+      "forbidden_actions": [
+        "write_main_master_play_or_release",
+        "merge_pr",
+        "publish_release",
+        "change_repository_security_settings"
+      ],
+      "evidence_required": [
+        "base_sha",
+        "head_sha",
+        "changed_files",
+        "draft_pr_url",
+        "review_and_test_status"
+      ],
+      "runtime_status": "not_connected"
+    }
+  ]
+}

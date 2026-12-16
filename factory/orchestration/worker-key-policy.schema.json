@@ -1,0 +1,30 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://lume.factory/schemas/worker-key-policy-v1.json",
+  "title":"Lume trusted worker key policy",
+  "type":"object",
+  "required":["schema_version","workers"],
+  "properties":{
+    "schema_version":{"const":1},
+    "workers":{"type":"array","items":{
+      "type":"object",
+      "required":["worker_id","keys"],
+      "properties":{
+        "worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "keys":{"type":"array","items":{
+          "type":"object",
+          "required":["fingerprint_sha256","status","not_before","not_after"],
+          "properties":{
+            "fingerprint_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+            "status":{"enum":["ACTIVE","REVOKED","RETIRED"]},
+            "not_before":{"type":"string","format":"date-time"},
+            "not_after":{"type":"string","format":"date-time"}
+          },
+          "additionalProperties":false
+        }}
+      },
+      "additionalProperties":false
+    }}
+  },
+  "additionalProperties":false
+}

@@ -1,0 +1,39 @@
+schema_version: 1
+pipeline_id: windows-desktop-v1
+platform: windows-desktop
+inputs:
+  required: [project_manifest, product_spec, acceptance_criteria, supported_windows_versions]
+phases:
+  - id: intake
+    outputs: [scope, non_goals, target_architectures]
+    gate: scope_is_explicit
+  - id: stack_selection
+    outputs: [architecture_decision, sdk_and_toolchain_matrix]
+    gate: stack_and_licenses_are_approved
+  - id: implementation
+    outputs: [source_diff]
+    gate: patch_is_scoped
+  - id: quality
+    outputs: [static_report, unit_test_report, dependency_report]
+    gate: required_checks_pass
+  - id: build_and_package
+    outputs: [build_log, unsigned_installer, artifact_sha256]
+    gate: package_exists_and_hash_is_recorded
+  - id: runtime
+    outputs: [install_uninstall_report, runtime_smoke_report, crash_logs]
+    gate: supported_windows_matrix_passes
+  - id: security_and_licenses
+    outputs: [security_report, sbom, license_report]
+    gate: no_unreviewed_critical_findings
+  - id: independent_review
+    outputs: [review_report, unresolved_risks]
+    gate: independent_review_complete
+  - id: delivery
+    outputs: [draft_pull_request, evidence_index]
+    gate: draft_pr_only
+failure_policy:
+  preserve_logs: true
+  classify_missing_windows_runner_as_blocked: true
+  allow_production_signing: false
+  allow_store_submission: false
+  allow_merge: false

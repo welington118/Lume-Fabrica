@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "project_id": "lume-unified-example",
+  "display_name": "Lume Unified App Example",
+  "product_spec": {
+    "summary": "Exemplo de projeto único coordenado para múltiplas famílias de dispositivos.",
+    "features": [
+      "Conta e preferências compartilhadas por contrato",
+      "Operação offline com sincronização opcional",
+      "Experiência adaptada a cada classe de dispositivo"
+    ],
+    "acceptance_criteria": [
+      "Regras de negócio compartilhadas passam nos testes de contrato",
+      "Cada alvo declara capacidades e limitações",
+      "Nenhum alvo é aprovado sem build e evidência runtime próprios"
+    ],
+    "data_contract_version": "1.0.0"
+  },
+  "shared_core": {
+    "modules": [
+      "domain",
+      "use-cases",
+      "validation",
+      "sync-contracts",
+      "design-tokens"
+    ],
+    "contracts": [
+      "user-preferences-v1",
+      "settings-sync-v1",
+      "capability-report-v1"
+    ],
+    "language_policy": "per_module_decision",
+    "shared_state": true
+  },
+  "platform_targets": [
+    {
+      "platform_id": "android-mobile",
+      "role": "primary",
+      "ui_adapter": "android-native-or-flutter",
+      "package_formats": [
+        "apk",
+        "aab"
+      ],
+      "validation_profile": "android-mobile-default",
+      "minimum_version": "TBD",
+      "architectures": [
+        "arm64-v8a",
+        "armeabi-v7a"
+      ],
+      "device_models": [],
+      "required_capabilities": [
+        "touch",
+        "local-storage"
+      ],
+      "distribution": "internal-draft-only"
+    },
+    {
+      "platform_id": "ios-ipados",
+      "role": "secondary",
+      "ui_adapter": "swiftui-or-flutter",
+      "package_formats": [
+        "ipa"
+      ],
+      "validation_profile": "ios-default",
+      "minimum_version": "TBD",
+      "architectures": [
+        "arm64"
+      ],
+      "device_models": [],
+      "required_capabilities": [
+        "touch",
+        "local-storage"
+      ],
+      "distribution": "internal-draft-only"
+    },
+    {
+      "platform_id": "windows-desktop",
+      "role": "secondary",
+      "ui_adapter": "native-wpf-or-tauri",
+      "package_formats": [
+        "msix",
+        "exe"
+      ],
+      "validation_profile": "windows-desktop-default",
+      "architectures": [
+        "x64",
+        "arm64"
+      ],
+      "device_models": [],
+      "required_capabilities": [
+        "keyboard",
+        "pointer",
+        "local-storage"
+      ],
+      "distribution": "internal-draft-only"
+    },
+    {
+      "platform_id": "linux-desktop",
+      "role": "secondary",
+      "ui_adapter": "gtk-qt-or-tauri",
+      "package_formats": [
+        "flatpak",
+        "appimage"
+      ],
+      "validation_profile": "linux-desktop-default",
+      "architectures": [
+        "x64",
+        "arm64"
+      ],
+      "device_models": [],
+      "required_capabilities": [
+        "keyboard",
+        "pointer",
+        "local-storage"
+      ],
+      "distribution": "internal-draft-only"
+    },
+    {
+      "platform_id": "wear-os",
+      "role": "companion",
+      "ui_adapter": "wear-compose",
+      "package_formats": [
+        "wearable-package"
+      ],
+      "validation_profile": "wear-os-model-matrix",
+      "required_capabilities": [
+        "small-screen",
+        "glanceable-ui"
+      ],
+      "distribution": "blocked-until-device-validation"
+    },
+    {
+      "platform_id": "android-tv",
+      "role": "secondary",
+      "ui_adapter": "android-tv-native",
+      "package_formats": [
+        "apk",
+        "aab"
+      ],
+      "validation_profile": "android-tv-dpad",
+      "required_capabilities": [
+        "remote-focus-navigation"
+      ],
+      "distribution": "internal-draft-only"
+    },
+    {
+      "platform_id": "tizen-tv",
+      "role": "secondary",
+      "ui_adapter": "tizen-web",
+      "package_formats": [
+        "wgt"
+      ],
+      "validation_profile": "tizen-tv-model-matrix",
+      "required_capabilities": [
+        "remote-focus-navigation"
+      ],
+      "distribution": "blocked-until-sdk-device-validation"
+    }
+  ],
+  "shared_services": [
+    {
+      "service_id": "preferences-sync",
+      "contract": "settings-sync-v1",
+      "transport": "https_api",
+      "offline_mode": true,
+      "sync_policy": "versioned conflict-resolution contract"
+    }
+  ],
+  "delivery_policy": {
+    "independent_packages": true,
+    "isolated_signing": true,
+    "release_automation": false,
+    "draft_pr_only": true
+  }
+}

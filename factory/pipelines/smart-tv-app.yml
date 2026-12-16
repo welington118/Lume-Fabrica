@@ -1,0 +1,32 @@
+schema_version: 1
+pipeline_id: smart-tv-app-v1
+platform: smart-tv
+inputs:
+  required: [project_manifest, product_spec, target_tv_os, exact_tv_models]
+phases:
+  - id: platform_discovery
+    outputs: [official_sdk_evidence, supported_device_matrix, store_constraints]
+    gate: target_os_sdk_and_distribution_path_are_verified
+  - id: tv_ux_specification
+    outputs: [ten_foot_ui_spec, remote_key_map, focus_order, accessibility_criteria]
+    gate: all_primary_flows_are_remote_operable
+  - id: implementation
+    outputs: [source_diff]
+    gate: platform_specific_lifecycle_is_handled
+  - id: quality_and_build
+    outputs: [static_report, unit_test_report, package, build_log, artifact_sha256]
+    gate: required_checks_pass
+  - id: device_validation
+    outputs: [emulator_or_device_report, remote_navigation_report, playback_report]
+    gate: declared_tv_matrix_passes
+  - id: security_and_licenses
+    outputs: [security_report, sbom, license_report]
+    gate: no_unreviewed_critical_findings
+  - id: delivery
+    outputs: [draft_pull_request, evidence_index]
+    gate: draft_pr_only
+failure_policy:
+  preserve_logs: true
+  classify_missing_tv_device_as_blocked: true
+  allow_store_submission: false
+  allow_merge: false

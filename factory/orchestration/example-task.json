@@ -1,0 +1,19 @@
+{
+  "task_id": "example-android-build",
+  "project_id": "example-product",
+  "target_platform": "android",
+  "phase": "target-build",
+  "required_capabilities": [
+    "android-build-if-sdk-installed"
+  ],
+  "required_toolchain": [
+    "JDK",
+    "Android SDK",
+    "Gradle"
+  ],
+  "evidence_required": [
+    "build-log",
+    "artifact-sha256",
+    "sdk-version-report"
+  ]
+}

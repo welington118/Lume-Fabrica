@@ -1,0 +1,20 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema",
+ "$id":"https://lume.factory/schemas/worker-identity-challenge-v1.json",
+ "title":"Lume Ed25519 Worker Identity Challenge",
+ "type":"object",
+ "required":["schema_version","worker_id","challenge_id","nonce","audience","issued_at","expires_at","public_key_pem","public_key_sha256","signature"],
+ "properties":{
+  "schema_version":{"const":1},
+  "worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+  "challenge_id":{"type":"string","minLength":16,"maxLength":128},
+  "nonce":{"type":"string","minLength":32,"maxLength":256,"pattern":"^[A-Za-z0-9_-]+$"},
+  "audience":{"type":"string","minLength":1,"maxLength":256},
+  "issued_at":{"type":"string","format":"date-time"},
+  "expires_at":{"type":"string","format":"date-time"},
+  "public_key_pem":{"type":"string","minLength":80,"maxLength":4096},
+  "public_key_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+  "signature":{"type":"string","minLength":80,"maxLength":128}
+ },
+ "additionalProperties":false
+}
