@@ -1,0 +1,10 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://lume.factory/schemas/artifact-handoff-v1.json","title":"Lume Immutable Artifact Handoff","type":"object",
+ "required":["schema_version","handoff_id","task_id","worker_id","source_commit","outcome","verification_status","created_at","artifacts","evidence"],
+ "properties":{
+  "schema_version":{"const":1},"handoff_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},"source_commit":{"type":"string","pattern":"^[a-f0-9]{40}$"},
+  "outcome":{"enum":["SUCCEEDED","FAILED","BLOCKED"]},"verification_status":{"const":"PENDING_INDEPENDENT_REVIEW"},"created_at":{"type":"string","format":"date-time"},
+  "artifacts":{"type":"array","items":{"type":"object","required":["logical_path","sha256","size_bytes","media_type"],"properties":{"logical_path":{"type":"string","minLength":1,"maxLength":512},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"size_bytes":{"type":"integer","minimum":0,"maximum":1073741824},"media_type":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}},
+  "evidence":{"type":"array","items":{"type":"string","minLength":1,"maxLength":512}}
+ },"additionalProperties":false
+}
