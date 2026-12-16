@@ -3,13 +3,13 @@ name: Lume Factory Autonomous Quality Cycle
 on:
   push:
     branches:
-      - "factory/**"
+      - "dev/**"
     paths:
       - "factory/**"
       - ".github/workflows/lume-factory-autonomous-quality-cycle.yml"
   pull_request:
     branches:
-      - "factory/**"
+      - "main"
     paths:
       - "factory/**"
       - ".github/workflows/lume-factory-autonomous-quality-cycle.yml"
