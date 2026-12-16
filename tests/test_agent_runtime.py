@@ -58,3 +58,11 @@ def test_provider_exception_is_audited_without_prompt(tmp_path):
     assert events[-1]["event_type"] == "agent_failed"
     assert events[-1]["details"]["error_type"] == "OSError"
     assert "segredo" not in str(events)
+
+def test_provider_cannot_return_oversized_text_with_fake_low_usage():
+    class OversizedTextProvider:
+        name = "oversized-text"
+        def generate(self, request):
+            return ProviderResponse("x" * (request.max_output_tokens * 4 + 1), 1, 1, self.name)
+    with pytest.raises(AgentRuntimeError, match="Texto retornado excede"):
+        AgentRuntime(OversizedTextProvider()).run(Task(title="x"), make_agent())
