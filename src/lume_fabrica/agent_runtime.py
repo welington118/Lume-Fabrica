@@ -52,6 +52,10 @@ class AgentRuntime:
         if not agent.enabled:
             self._audit(task.id, "agent_blocked", {"reason": "agent_disabled", "agent_id": agent.agent_id})
             raise AgentRuntimeError("Agente desabilitado")
+        if not all(isinstance(value, str) for value in (
+            agent.agent_id, agent.role, agent.instructions, task.title, task.description
+        )):
+            raise AgentRuntimeError("Campos do agente e da tarefa devem ser texto")
         if not agent.agent_id.strip() or not agent.role.strip():
             raise AgentRuntimeError("Identidade e função do agente são obrigatórias")
         prompt = (f"Função: {agent.role.strip()}\n"
@@ -98,6 +102,8 @@ class AgentRuntime:
             raise AgentRuntimeError("Resposta do provedor possui formato inválido")
         if not isinstance(response.text, str) or not response.text.strip():
             raise AgentRuntimeError("Resposta vazia ou inválida")
+        if len(response.text) > self.limits.max_output_tokens * 4:
+            raise AgentRuntimeError("Texto retornado excede o limite máximo de saída")
         if not isinstance(response.provider, str) or not response.provider.strip():
             raise AgentRuntimeError("Identificação do provedor ausente")
         if (not isinstance(response.input_tokens, int) or isinstance(response.input_tokens, bool)
