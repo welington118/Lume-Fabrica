@@ -1,0 +1,36 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://lume.factory/schemas/authorization-policy-v1.json",
+  "title":"Lume Factory role-based authorization policy",
+  "type":"object",
+  "required":["schema_version","policy_id","principals","permissions","explicit_denials"],
+  "properties":{
+    "schema_version":{"const":1},
+    "policy_id":{"type":"string","pattern":"^[A-Za-z0-9._:-]{1,128}$"},
+    "principals":{"type":"array","items":{
+      "type":"object",
+      "required":["principal_id","role","status","not_before","not_after","scopes"],
+      "properties":{
+        "principal_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "role":{"enum":["observer","worker","builder","test-operator","security-reviewer","release-manager","policy-admin"]},
+        "status":{"enum":["ACTIVE","SUSPENDED","REVOKED"]},
+        "not_before":{"type":"string","format":"date-time"},
+        "not_after":{"type":"string","format":"date-time"},
+        "scopes":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9._:/-]{1,128}$"},"uniqueItems":true}
+      },
+      "additionalProperties":false
+    }},
+    "permissions":{"type":"array","items":{
+      "type":"object",
+      "required":["role","action","resource_prefix"],
+      "properties":{
+        "role":{"enum":["observer","worker","builder","test-operator","security-reviewer","release-manager","policy-admin"]},
+        "action":{"type":"string","pattern":"^[A-Z][A-Z0-9_]{1,63}$"},
+        "resource_prefix":{"type":"string","pattern":"^[A-Za-z0-9._:/-]{1,128}$"}
+      },
+      "additionalProperties":false
+    }},
+    "explicit_denials":{"type":"array","items":{"type":"string","pattern":"^[A-Z][A-Z0-9_]{1,63}$"},"uniqueItems":true}
+  },
+  "additionalProperties":false
+}
