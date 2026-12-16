@@ -2,7 +2,7 @@
 
 Fábrica modular para automatizar o ciclo de desenvolvimento de software, começando por projetos Android. O objetivo é evoluir com agentes especializados, testes, diagnóstico, compilação e rastreabilidade, mantendo controles de segurança.
 
-> **Estado:** núcleo 0.2.0. Persistência SQLite e trilha de eventos estão disponíveis. Ainda não é uma fábrica autônoma completa; integrações externas e execução de agentes estão desabilitadas por padrão.
+> **Estado:** núcleo 0.2.0. Persistência SQLite, trilha de eventos e runtime local com provedor simulado estão disponíveis. Ainda não é uma fábrica autônoma completa; provedores externos, ferramentas e execução de ações em projetos permanecem desabilitados.
 
 ## Princípios
 - Open source e modular.
@@ -21,6 +21,27 @@ python -m pip install -e ".[dev]"
 lume-fabrica status
 python -m pytest -q
 ```
+
+## Runtime local de agentes
+
+A Fase 2 adiciona contratos independentes de provedor e um runtime local:
+```python
+from lume_fabrica.agent_runtime import AgentRuntime, AgentSpec
+from lume_fabrica.models import Task
+from lume_fabrica.providers import MockProvider
+
+runtime = AgentRuntime(MockProvider())
+result = runtime.run(
+    Task(title="Revisar arquitetura"),
+    AgentSpec("architect", "Arquiteto", "Liste riscos e recomendações."),
+)
+print(result.text)
+```
+O MockProvider não usa rede nem credenciais. O runtime valida limites de prompt e
+tokens, registra eventos no SQLite e trata a resposta como texto não confiável.
+Ele não executa código, shell, ferramentas, patches ou chamadas GitHub. Consulte
+[factory/docs/AGENT_RUNTIME_PHASE_2.md](factory/docs/AGENT_RUNTIME_PHASE_2.md)
+para limites e próximos critérios de segurança.
 
 ## Persistência SQLite
 O orquestrador pode receber `SQLiteTaskStore` para restaurar tarefas após reinício e registrar eventos:
