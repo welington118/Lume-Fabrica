@@ -1,0 +1,13 @@
+{
+ "$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://lume.factory/schemas/task-envelope-v1.json","title":"Lume Cooperative Task Envelope","type":"object",
+ "required":["schema_version","task_id","project_id","task_type","source_commit","target","issued_at","expires_at","nonce","authorization_ref","limits","policy"],
+ "properties":{
+  "schema_version":{"const":1},"task_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","pattern":"^[a-z][a-z0-9-]{1,47}$"},
+  "task_type":{"enum":["SPECIFY","GENERATE","STATIC_CHECKS","UNIT_TESTS","BUILD","DEVICE_TESTS","SECURITY_REVIEW","PACKAGE"]},
+  "source_commit":{"type":"string","pattern":"^[a-f0-9]{40}$"},
+  "target":{"type":"object","required":["platform","version_track"],"properties":{"platform":{"type":"string","minLength":1,"maxLength":64},"version_track":{"enum":["current_stable","previous_supported","legacy_still_deployed","preview_opt_in"]}},"additionalProperties":false},
+  "issued_at":{"type":"string","format":"date-time"},"expires_at":{"type":"string","format":"date-time"},"nonce":{"type":"string","pattern":"^[A-Za-z0-9_-]{16,128}$"},"authorization_ref":{"type":"string","minLength":8,"maxLength":256},
+  "limits":{"type":"object","required":["runtime_seconds","output_bytes","max_attempts"],"properties":{"runtime_seconds":{"type":"integer","minimum":1,"maximum":14400},"output_bytes":{"type":"integer","minimum":1,"maximum":1073741824},"max_attempts":{"type":"integer","minimum":1,"maximum":3}},"additionalProperties":false},
+  "policy":{"type":"object","required":["network","privileged_execution","host_mounts","production_secrets","signing","release","auto_merge"],"properties":{"network":{"enum":["DENY","ALLOWLIST_ONLY"]},"privileged_execution":{"const":false},"host_mounts":{"const":false},"production_secrets":{"const":false},"signing":{"const":false},"release":{"const":false},"auto_merge":{"const":false}},"additionalProperties":false}
+ },"additionalProperties":false
+}
