@@ -6,13 +6,16 @@ execute tools, create sandboxes, access GitHub, or apply patches.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+PROJECTS_DIR = ROOT / "projects"
 PROFILE_FILE = ROOT / "knowledge" / "agent-profiles.json"
 CATALOG_FILE = ROOT / "knowledge" / "skill-catalog.json"
+REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 TASK_ROUTES = {
     "research": "researcher",
@@ -26,7 +29,30 @@ TASK_ROUTES = {
 TASK_KEYS = {"task_id", "task_type", "goal", "repository"}
 
 
-def dispatch_task(task: Any, profiles_doc: Any, catalog_doc: Any) -> dict[str, Any]:
+def registered_repositories() -> set[str]:
+    """Return repositories explicitly registered by factory project manifests.
+
+    Invalid or incomplete manifests are ignored, which fails closed: a project
+    cannot be dispatched until its repository is explicitly registered.
+    """
+    repositories: set[str] = set()
+    for path in sorted(PROJECTS_DIR.glob("*.json")):
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        repository = document.get("repository") if isinstance(document, dict) else None
+        if isinstance(repository, str) and REPOSITORY_PATTERN.fullmatch(repository):
+            repositories.add(repository)
+    return repositories
+
+
+def dispatch_task(
+    task: Any,
+    profiles_doc: Any,
+    catalog_doc: Any,
+    allowed_repositories: set[str] | None = None,
+) -> dict[str, Any]:
     if not isinstance(task, dict):
         return {"status": "rejected", "reason": "task must be a JSON object"}
     if set(task) != TASK_KEYS:
@@ -34,8 +60,10 @@ def dispatch_task(task: Any, profiles_doc: Any, catalog_doc: Any) -> dict[str, A
     for key in ("task_id", "task_type", "goal", "repository"):
         if not isinstance(task.get(key), str) or not task[key].strip():
             return {"status": "rejected", "reason": f"{key} must be a non-empty string"}
-    if task["repository"] != "welington118/Lume2-Launcher":
-        return {"status": "rejected", "reason": "repository is outside the authorized Lume repository"}
+
+    repository_allowlist = registered_repositories() if allowed_repositories is None else allowed_repositories
+    if task["repository"] not in repository_allowlist:
+        return {"status": "rejected", "reason": "repository is not registered in factory/projects"}
 
     profile_id = TASK_ROUTES.get(task["task_type"])
     if profile_id is None:
@@ -74,6 +102,7 @@ def dispatch_task(task: Any, profiles_doc: Any, catalog_doc: Any) -> dict[str, A
         "status": state,
         "task_id": task["task_id"],
         "task_type": task["task_type"],
+        "repository": task["repository"],
         "profile_id": profile_id,
         "profile_title": profile.get("title"),
         "runtime_status": runtime_status,
