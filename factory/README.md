@@ -2,6 +2,10 @@
 
 A Fábrica Lume é a plataforma de engenharia para criar e manter aplicativos independentes para as principais famílias de sistemas operacionais comercializadas. O Lume 2 Launcher continua sendo o primeiro produto Android acompanhado; a fábrica não deve transformar o launcher em um aplicativo monolítico nem misturar fontes, IDs, versões ou dados de outros produtos.
 
+## Registro e autorização de projetos
+
+Cada projeto que pode receber tarefas deve declarar seu repositório GitHub no manifesto `factory/projects/<project-id>.json`, no campo `repository` (`owner/name`). O despachante só aceita destinos presentes nesses manifestos; repositórios não registrados, inclusive o próprio repositório da fábrica, são rejeitados. Registrar um projeto não concede permissão de escrita: os perfis continuam declarativos e a execução exige atestação de runtime e controles externos.
+
 ## Cobertura de mercado
 
 O objetivo é descobrir e testar versões atuais, versões anteriores ainda suportadas e versões legadas ainda utilizadas, quando houver SDK e caminho técnico/legal de distribuição. A matriz inclui:
