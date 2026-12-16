@@ -16,6 +16,11 @@ class Orchestrator:
         self.tasks: dict[str, Task] = {}
         if store is not None:
             self.tasks = {task.id: task for task in store.list_tasks()}
+            for task in self.tasks.values():
+                if task.status == TaskStatus.RUNNING:
+                    task.status = TaskStatus.FAILED
+                    task.touch()
+                    self._save(task, "task_recovered_after_interruption")
 
     def _save(self, task: Task, event: str, details: dict | None = None) -> None:
         if self.store is not None:
