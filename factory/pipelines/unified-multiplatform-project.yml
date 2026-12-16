@@ -1,0 +1,62 @@
+schema_version: 1
+pipeline_id: unified-multiplatform-project-v1
+description: "One product specification coordinated across shared core and independent platform targets."
+inputs:
+  required: [unified_project_manifest, product_spec, acceptance_criteria]
+phases:
+  - id: product_specification
+    outputs: [canonical_spec, feature_ids, acceptance_criteria]
+    gate: "spec_is_versioned_and_testable"
+  - id: target_capability_discovery
+    outputs: [target_matrix, sdk_matrix, capability_gaps]
+    gate: "every_target_has_evidence_or_explicit_blocker"
+  - id: architecture
+    outputs: [shared_core_plan, contract_versions, adapter_plan, stack_decisions]
+    gate: "no_platform_api_leaks_into_shared_domain"
+  - id: shared_core
+    outputs: [domain_modules, contract_tests, shared_test_report]
+    gate: "shared_contracts_and_core_tests_pass"
+  - id: platform_adapters
+    outputs: [adapter_implementations, capability_reports]
+    gate: "required_capabilities_have_real_implementations_or_target_is_blocked"
+  - id: platform_experiences
+    outputs: [platform_uis, accessibility_reports, ui_test_scenarios]
+    gate: "each_target_uses_its_input_and_accessibility_model"
+  - id: target_builds
+    outputs: [per_target_packages, build_logs, sha256_manifests]
+    gate: "each_package_has_its_own_successful_build_evidence"
+  - id: target_runtime_tests
+    outputs: [per_target_device_reports, screenshots, runtime_logs]
+    gate: "each_required_target_passes_its_own_runtime_matrix"
+  - id: cross_target_consistency
+    outputs: [contract_compatibility_report, feature_coverage_matrix]
+    gate: "shared_features_match_contracts_or_deviations_are_documented"
+  - id: security_privacy_licenses
+    outputs: [per_target_security_reports, aggregate_sbom, license_report, privacy_review]
+    gate: "no_unreviewed_critical_findings"
+  - id: independent_review
+    outputs: [review_report, unresolved_risks]
+    gate: "reviewer_is_independent"
+  - id: delivery
+    outputs: [target_artifact_index, unified_evidence_index, draft_pr]
+    gate: "draft_pr_only"
+failure_policy:
+  retry_limit_per_phase: 2
+  preserve_logs_on_failure: true
+  preserve_failed_test_reports: true
+  classify_infrastructure_blocks: true
+  allow_merge: false
+  allow_release_or_publish: false
+  allow_production_signing: false
+target_isolation:
+  separate_sdk_and_toolchain: true
+  separate_package_identity: true
+  separate_signing_material: true
+  separate_runtime_environment: true
+  shared_contract_versions: true
+human_gates:
+  - production_credentials
+  - signing_and_release
+  - store_publication
+  - privacy_permission_changes
+  - protected_branch_merge
