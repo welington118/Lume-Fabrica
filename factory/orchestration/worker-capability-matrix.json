@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "policy": {
+    "selection": "capability_based_not_os_name_based",
+    "unknown_capability": "BLOCKED",
+    "conditional_capability": "CONDITIONAL_REQUIRES_PREFLIGHT",
+    "target_test_requires_matching_runtime_or_device": true,
+    "build_does_not_imply_runtime": true,
+    "no_auto_merge_or_release": true
+  },
+  "workers": [
+    {
+      "id": "linux-x64",
+      "host_platform": "linux",
+      "architectures": [
+        "x86_64"
+      ],
+      "roles": [
+        "architect",
+        "implementer",
+        "static-analysis",
+        "contract-test",
+        "builder",
+        "reviewer"
+      ],
+      "capabilities": [
+        "git",
+        "python",
+        "portable-static-analysis",
+        "shared-core-tests",
+        "android-build-if-sdk-installed",
+        "linux-build-native"
+      ],
+      "conditional_capabilities": [
+        "windows-cross-build-if-toolchain-installed",
+        "android-device-test-if-device-bridge-attached"
+      ],
+      "target_runtime": [
+        "linux"
+      ],
+      "notes": "Android build requires compatible JDK, Android SDK/NDK and pinned Gradle; target runtime evidence needs Android emulator/device.",
+      "native_build_targets": [
+        "linux"
+      ],
+      "conditional_build_targets": [
+        "android",
+        "windows"
+      ]
+    },
+    {
+      "id": "linux-arm64",
+      "host_platform": "linux",
+      "architectures": [
+        "aarch64"
+      ],
+      "roles": [
+        "architect",
+        "implementer",
+        "static-analysis",
+        "contract-test",
+        "builder",
+        "reviewer"
+      ],
+      "capabilities": [
+        "git",
+        "python",
+        "portable-static-analysis",
+        "shared-core-tests",
+        "linux-build-native"
+      ],
+      "conditional_capabilities": [
+        "android-build-if-sdk-installed",
+        "android-device-test-if-device-bridge-attached"
+      ],
+      "target_runtime": [
+        "linux"
+      ],
+      "notes": "Validate ABI and toolchain availability; ARM64 host does not imply every target ABI is supported.",
+      "native_build_targets": [
+        "linux"
+      ],
+      "conditional_build_targets": [
+        "android"
+      ]
+    },
+    {
+      "id": "windows-x64",
+      "host_platform": "windows",
+      "architectures": [
+        "x86_64"
+      ],
+      "roles": [
+        "architect",
+        "implementer",
+        "static-analysis",
+        "contract-test",
+        "builder",
+        "reviewer"
+      ],
+      "capabilities": [
+        "git",
+        "python",
+        "portable-static-analysis",
+        "shared-core-tests",
+        "windows-build-native",
+        "windows-runtime-test"
+      ],
+      "conditional_capabilities": [
+        "android-build-if-sdk-installed",
+        "linux-cross-build-if-toolchain-installed"
+      ],
+      "target_runtime": [
+        "windows"
+      ],
+      "notes": "iOS/macOS builds require macOS/Xcode; Android builds require Android toolchain installed.",
+      "native_build_targets": [
+        "windows"
+      ],
+      "conditional_build_targets": [
+        "android",
+        "linux"
+      ]
+    },
+    {
+      "id": "macos-arm64",
+      "host_platform": "macos",
+      "architectures": [
+        "arm64"
+      ],
+      "roles": [
+        "architect",
+        "implementer",
+        "static-analysis",
+        "contract-test",
+        "builder",
+        "reviewer"
+      ],
+      "capabilities": [
+        "git",
+        "python",
+        "portable-static-analysis",
+        "shared-core-tests"
+      ],
+      "conditional_capabilities": [
+        "android-build-if-sdk-installed",
+        "linux-cross-build-if-toolchain-installed",
+        "apple-build-if-xcode-installed",
+        "apple-simulator-if-runtime-installed"
+      ],
+      "target_runtime": [
+        "macos",
+        "ios",
+        "ipados",
+        "watchos",
+        "tvos"
+      ],
+      "notes": "Apple target builds and signing require matching Xcode/SDK, entitlements, eligible accounts and policy; runtime target still needs simulator/device.",
+      "native_build_targets": [
+        "macos",
+        "ios",
+        "ipados",
+        "watchos",
+        "tvos"
+      ],
+      "conditional_build_targets": [
+        "android",
+        "linux"
+      ]
+    },
+    {
+      "id": "macos-x64",
+      "host_platform": "macos",
+      "architectures": [
+        "x86_64"
+      ],
+      "roles": [
+        "architect",
+        "implementer",
+        "static-analysis",
+        "contract-test",
+        "builder",
+        "reviewer"
+      ],
+      "capabilities": [
+        "git",
+        "python",
+        "portable-static-analysis",
+        "shared-core-tests"
+      ],
+      "conditional_capabilities": [
+        "android-build-if-sdk-installed",
+        "apple-build-if-xcode-installed",
+        "apple-simulator-if-runtime-installed"
+      ],
+      "target_runtime": [
+        "macos",
+        "ios",
+        "ipados",
+        "watchos",
+        "tvos"
+      ],
+      "notes": "Check current Xcode host support and target architecture before assignment.",
+      "native_build_targets": [
+        "macos",
+        "ios",
+        "ipados",
+        "watchos",
+        "tvos"
+      ],
+      "conditional_build_targets": [
+        "android"
+      ]
+    },
+    {
+      "id": "android-termux",
+      "host_platform": "android",
+      "architectures": [
+        "arm64-v8a",
+        "armeabi-v7a"
+      ],
+      "roles": [
+        "implementer",
+        "static-analysis",
+        "contract-test",
+        "reviewer"
+      ],
+      "capabilities": [
+        "git-if-installed",
+        "python-if-installed",
+        "portable-script-work-if-dependencies-installed"
+      ],
+      "conditional_capabilities": [
+        "shared-core-tests-if-runtime-compatible",
+        "linux-cli-experiments-in-termux",
+        "android-device-test-via-local-adb-or-accessibility"
+      ],
+      "target_runtime": [
+        "android-device"
+      ],
+      "notes": "Conditional profile only. Termux is not a general Linux desktop host; no native Linux desktop runtime/build claim. Requires preflight and user-authorized device access.",
+      "native_build_targets": [],
+      "conditional_build_targets": []
+    },
+    {
+      "id": "android-device",
+      "host_platform": "android",
+      "architectures": [
+        "device-reported"
+      ],
+      "roles": [
+        "device-tester",
+        "integration-tester"
+      ],
+      "capabilities": [
+        "android-runtime-test",
+        "android-ui-test-if-harness-installed",
+        "web-client-test-if-browser-supported",
+        "https-api-integration-test"
+      ],
+      "conditional_capabilities": [
+        "bluetooth-pairing-test-if-authorized"
+      ],
+      "target_runtime": [
+        "android"
+      ],
+      "notes": "A phone/tablet is a target test device, not a substitute for Linux/Windows/macOS build hosts.",
+      "native_build_targets": [],
+      "conditional_build_targets": []
+    },
+    {
+      "id": "wearable-device",
+      "host_platform": "wearable",
+      "architectures": [
+        "device-reported"
+      ],
+      "roles": [
+        "device-tester"
+      ],
+      "capabilities": [
+        "wearable-runtime-test-if-matching-app-installed"
+      ],
+      "conditional_capabilities": [
+        "sensor-test-if-permission-and-hardware-available",
+        "pairing-test-if-companion-and-device-available"
+      ],
+      "target_runtime": [
+        "wear-os",
+        "watchos",
+        "vendor-wearable"
+      ],
+      "notes": "Exact model, OS, app install path, permissions and vendor rules are mandatory.",
+      "native_build_targets": [],
+      "conditional_build_targets": []
+    },
+    {
+      "id": "tv-device",
+      "host_platform": "smart-tv",
+      "architectures": [
+        "device-reported"
+      ],
+      "roles": [
+        "device-tester"
+      ],
+      "capabilities": [
+        "tv-runtime-test-if-target-app-installed"
+      ],
+      "conditional_capabilities": [
+        "remote-focus-test-if-remote-and-harness-available"
+      ],
+      "target_runtime": [
+        "android-tv",
+        "google-tv",
+        "tizen-tv",
+        "webos-tv",
+        "roku-os",
+        "fire-tv",
+        "fire-tv-vega"
+      ],
+      "notes": "Exact TV model, OS/firmware, SDK and distribution restrictions must match.",
+      "native_build_targets": [],
+      "conditional_build_targets": []
+    }
+  ]
+}
