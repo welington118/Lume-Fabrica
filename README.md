@@ -22,6 +22,15 @@ lume-fabrica status
 python -m pytest -q
 ```
 
+## Colaboração Multi-IA
+
+A fábrica agora possui uma pipeline sequencial limitada para os papéis de
+pesquisador, arquiteto, desenvolvedor, QA e revisor. Cada etapa recebe o
+contexto textual anterior, tem seus tokens contabilizados e gera eventos de
+auditoria. Falhas interrompem a execução; não há repetição automática nem
+execução de ferramentas. Veja
+[factory/docs/MULTI_AGENT_COLLABORATION.md](factory/docs/MULTI_AGENT_COLLABORATION.md).
+
 ## Runtime local de agentes
 
 A Fase 2 adiciona contratos independentes de provedor e um runtime local:
