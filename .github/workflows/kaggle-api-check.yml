@@ -1,6 +1,9 @@
 name: Kaggle API connection check
 
 on:
+  push:
+    branches:
+      - integration/kaggle-api
   workflow_dispatch:
 
 permissions:
