@@ -10,7 +10,7 @@ Usar Kaggle como ambiente complementar de pesquisa, análise de dados, avaliaç�
 - Branch de integração existente: `integration/kaggle-api`.
 - Workflow existente: `.github/workflows/kaggle-api-check.yml`.
 - Secret esperado pelo workflow atual: `KAGGLE_API_TOKEN`.
-- O workflow apenas valida autenticação da API; não envia código-fonte nem executa alterações no repositório.
+- O workflow apenas valida autenticação da API; não envia código-fonte nem executa alterações no repositório. A execução mais recente falhou na etapa de presença do secret, indicando que `KAGGLE_API_TOKEN` não está disponível para esse repositório/branch.
 
 ### Lume 2 Launcher
 - Branch de trabalho autorizada: `recovery/lume2-0.9.697-source-import`.
@@ -18,7 +18,7 @@ Usar Kaggle como ambiente complementar de pesquisa, análise de dados, avaliaç�
 - Notebook: `research/kaggle/Lume2_Structural_Audit.ipynb`.
 - Exportador: `scripts/export_kaggle_inventory.py`.
 - A análise usa apenas metadados estruturais; não exporta conteúdo do código-fonte.
-- O workflow do Lume 2 exige `KAGGLE_USERNAME` e `KAGGLE_KEY` como GitHub Actions secrets.
+- O workflow do Lume 2 exige `KAGGLE_USERNAME` e `KAGGLE_API_TOKEN` como GitHub Actions secrets.
 
 ## Política para novos repositórios
 
