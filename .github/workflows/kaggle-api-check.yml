@@ -1,0 +1,49 @@
+name: Kaggle API connection check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kaggle-api-check:
+    name: Validate Kaggle API access
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - name: Check required secret
+        shell: bash
+        run: |
+          if [ -z "$KAGGLE_API_TOKEN" ]; then
+            echo "::error::Missing repository secret KAGGLE_API_TOKEN."
+            echo "Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Kaggle CLI
+        run: python -m pip install --disable-pip-version-check kaggle
+
+      - name: Verify Kaggle API authentication
+        shell: bash
+        run: |
+          kaggle --version
+          kaggle datasets list --page-size 1 --quiet
+
+      - name: Record connection result
+        if: always()
+        run: |
+          {
+            echo "## Kaggle API check"
+            echo "- Repository: \`welington118/Lume-Fabrica\`"
+            echo "- Branch: \`integration/kaggle-api\`"
+            echo "- Authentication test: see job result above"
+            echo "- No source code, protected branches, or bot configurations were modified."
+          } >> "$GITHUB_STEP_SUMMARY"
