@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lume_fabrica.executors import (  # noqa: E402
-    AiderExecutor, ExecutionEvidence)
+    AiderExecutor, ExecutionEvidence, ExecutionStatus, IsolationProof)
 from lume_fabrica.workspace_evidence import (  # noqa: E402
     IsolatedWorkspace, WorkspaceLimits, apply_workspace_diff,
     changed_files_provider, diff_snapshots, prepare_isolated_copy,
@@ -182,19 +182,25 @@ class WorkspaceEvidenciaTest(unittest.TestCase):
         _write(self.root, "a.txt", b"um")
         before = snapshot_workspace(self.root)
 
-        def runner(argv, cwd, timeout):
+        def runner(argv, cwd, timeout, env=None):
             _write(Path(cwd), "a.txt", b"dois")
             _write(Path(cwd), "b.txt", b"novo")
             return subprocess.CompletedProcess(argv, 0, "ok", "")
 
         executor = AiderExecutor(
             runner=runner, which=lambda binary: "/bin/fake",
-            changed_files=changed_files_provider(before))
+            changed_files=changed_files_provider(before),
+            isolation=IsolationProof(True, True, "sandbox-fake-teste"),
+            isolated_root=self.root)
         from lume_fabrica.executors import ExecutionRequest
         result = executor.execute(ExecutionRequest(
             task_id=1, instruction="ajustar", workdir=str(self.root),
-            allow_unknown_cost=True))
-        self.assertTrue(result.ok)
+            allow_unknown_cost=True, files=("a.txt",),
+            model="ollama_chat/modelo"))
+        # b.txt criado fora do escopo aprovado: resultado nao aceito,
+        # mas a evidencia de arquivos continua completa e conhecida.
+        self.assertEqual(result.status, ExecutionStatus.BLOCKED_POLICY)
+        self.assertIn("b.txt", result.error)
         self.assertEqual(result.evidence.files_changed, ("a.txt", "b.txt"))
         self.assertTrue(result.evidence.files_changed_known)
         # apply_workspace_diff sobre evidência qualquer (ex.: mock).
