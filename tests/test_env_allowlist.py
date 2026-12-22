@@ -18,7 +18,7 @@ from lume_fabrica.executors import (
     ExecutionStatus, IsolationProof, SubprocessExecutor,
     clean_executor_environment)
 
-SECRET = "segredo-ficticio-nao-usar"
+SECRET = "placeholder"  # fictício; reconhecido pela auditoria
 
 
 class EnvAllowlistTest(unittest.TestCase):
