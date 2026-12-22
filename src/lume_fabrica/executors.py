@@ -456,6 +456,9 @@ class MockExecutor:
 
     name = "mock"
     cost_mode = CostMode.ZERO
+    # Único executor que pode rodar sem aprovação humana: não spawna
+    # processo, não toca rede nem disco fora do que o chamador simula.
+    requires_human_approval = False
 
     def __init__(self, outcomes: Sequence[MockOutcome] | None = None):
         self._outcomes = list(outcomes or [MockOutcome()])
@@ -544,6 +547,9 @@ class SubprocessExecutor:
     name = "subprocess"
     binary = ""
     cost_mode = CostMode.UNKNOWN
+    # Executor real (spawna processo): aprovação humana é obrigatória e
+    # ``requires_approval=False`` no request nunca pula o gate.
+    requires_human_approval = True
 
     def __init__(self, *, runner: Runner | None = None,
                  which: Callable[[str], str | None] = shutil.which,
@@ -1055,23 +1061,46 @@ def run_gated(store, adapter: ExecutorAdapter,
     second call can never reuse the same human decision.
     """
     request.validate()
+    # Fronteira de confiança imposta (auditoria 2026-12-22, achado 6):
+    # ``requires_approval=False`` só vale p/ executor que declara não
+    # precisar de aprovação (mock). Adapter desconhecido/sem a declaração
+    # é tratado como real (fail-closed): sem aprovação, nada executa e
+    # nenhuma aprovação é pedida/consumida.
+    if not request.requires_approval and getattr(
+            adapter, "requires_human_approval", True) is not False:
+        return _with_instruction_warnings(_blocked(
+            adapter.name, ExecutionStatus.BLOCKED_POLICY,
+            f"Executor '{adapter.name}' exige aprovação humana; "
+            "requires_approval=False não pula o gate p/ executor real. "
+            "Nada foi executado."), request)
     # Não pedir nem consumir aprovação humana p/ execução que já nasce
     # bloqueada por custo ou binário ausente: nada executaria e a decisão
     # de uso único seria queimada à toa.
-    blocked = cost_gate(adapter, request)
-    if blocked is not None:
-        return blocked
-    if not adapter.available():
-        return _blocked(adapter.name, ExecutionStatus.UNAVAILABLE,
-                        f"Executor '{adapter.name}' indisponível; "
-                        "aprovação não foi pedida nem consumida.")
-    # Gate de política (ex.: isolamento não provado no aider) também não
-    # pede nem consome aprovação: decisão humana não fura o critério.
-    preflight = getattr(adapter, "preflight", None)
-    if callable(preflight):
-        blocked = preflight(request)
+    try:
+        blocked = cost_gate(adapter, request)
         if blocked is not None:
             return blocked
+        if not adapter.available():
+            return _blocked(adapter.name, ExecutionStatus.UNAVAILABLE,
+                            f"Executor '{adapter.name}' indisponível; "
+                            "aprovação não foi pedida nem consumida.")
+        # Gate de política (ex.: isolamento não provado no aider) também
+        # não pede nem consome aprovação: decisão humana não fura o
+        # critério.
+        preflight = getattr(adapter, "preflight", None)
+        if callable(preflight):
+            blocked = preflight(request)
+            if blocked is not None:
+                if not isinstance(blocked, ExecutionResult):
+                    raise TypeError("preflight retornou resultado inválido")
+                return blocked
+    except Exception as exc:
+        # Adapter malformado/explosivo antes da aprovação: fail-closed,
+        # sem pedir/consumir decisão humana e sem spawn.
+        return _with_instruction_warnings(_blocked(
+            adapter.name, ExecutionStatus.BLOCKED_POLICY,
+            f"Executor '{adapter.name}' recusado no pré-voo "
+            f"({type(exc).__name__}); nada foi executado."), request)
     if request.requires_approval:
         # Aprovacao vale p/ ESTE executor/modo de custo: aprovar o mock
         # nao autoriza o aider com a mesma instrucao.
@@ -1087,4 +1116,21 @@ def run_gated(store, adapter: ExecutorAdapter,
                 f"Aguardando aprovação humana #{approval_id} para "
                 f"'{request.approval_action}'; nada foi executado."), request)
         store.consume_approval(approval.id)
-    return _with_instruction_warnings(adapter.execute(request), request)
+    try:
+        result = adapter.execute(request)
+    except Exception as exc:
+        # Aprovação já consumida continua consumida (fail-closed), mas a
+        # falha vira evidência em vez de crash sem resultado.
+        return _with_instruction_warnings(_blocked(
+            adapter.name, ExecutionStatus.FAILED,
+            f"Executor '{adapter.name}' falhou "
+            f"({type(exc).__name__}); resultado não aceito."), request)
+    if not isinstance(result, ExecutionResult) \
+            or not isinstance(result.status, ExecutionStatus) \
+            or not isinstance(result.evidence, ExecutionEvidence) \
+            or result.evidence.executor != adapter.name:
+        return _with_instruction_warnings(_blocked(
+            adapter.name, ExecutionStatus.FAILED,
+            f"Executor '{adapter.name}' retornou resultado inválido; "
+            "resultado não aceito."), request)
+    return _with_instruction_warnings(result, request)
