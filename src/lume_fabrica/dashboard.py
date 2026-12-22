@@ -2,21 +2,98 @@ from __future__ import annotations
 
 import html
 import json
+import re
+
+from .security import redact_text
+
+# Painel é arquivo compartilhável gerado de texto livre (nome de projeto,
+# evento, título de relatório): além de escapar HTML, redige segredo
+# reconhecível, remove caracteres de controle e tem teto de tamanho —
+# antes, segredo colado num evento saía cru no HTML, entrada malformada
+# quebrava com traceback (KeyError/TypeError) e 20 eventos gigantes
+# geravam HTML de megabytes sem aviso.
+_MAX_ITEMS = 100
+_MAX_TEXT = 500
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _text(value, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"dashboard: campo '{field}' deve ser texto")
+    value = _CONTROL_RE.sub("", redact_text(value))
+    if len(value) > _MAX_TEXT:
+        value = value[:_MAX_TEXT] + "… [truncado]"
+    return html.escape(value)
+
+
+def _items(status: dict, key: str, fields: tuple[str, ...], render) -> str:
+    values = status[key]
+    if not isinstance(values, list):
+        raise ValueError(f"dashboard: '{key}' deve ser lista")
+    rendered = []
+    for value in values[:_MAX_ITEMS]:
+        if not isinstance(value, dict):
+            raise ValueError(f"dashboard: item de '{key}' deve ser objeto")
+        for field in fields:
+            if field not in value:
+                raise ValueError(f"dashboard: item de '{key}' sem '{field}'")
+        rendered.append(f"<li>{render(value)}</li>")
+    if len(values) > _MAX_ITEMS:
+        rendered.append(
+            f"<li>… e mais {len(values) - _MAX_ITEMS} registro(s) não exibido(s).</li>")
+    return "".join(rendered) or "<li>Nenhum registro.</li>"
+
+
+def _counts(status: dict, key: str) -> str:
+    values = status[key]
+    if not isinstance(values, dict) or len(values) > _MAX_ITEMS or any(
+            not isinstance(k, str) or len(k) > _MAX_TEXT
+            or isinstance(v, bool) or not isinstance(v, int) or v < 0
+            for k, v in values.items()):
+        raise ValueError(f"dashboard: '{key}' deve mapear texto p/ inteiro >= 0")
+    # Chave também é texto livre: escapar HTML não redige segredo colado
+    # como "status" adulterado — era o vazamento restante do painel.
+    redacted = {redact_text(k): v for k, v in values.items()}
+    return html.escape(json.dumps(redacted, ensure_ascii=False, allow_nan=False))
 
 
 def render_dashboard(status: dict) -> str:
-    def items(values, render):
-        return "".join(f"<li>{render(v)}</li>" for v in values) or "<li>Nenhum registro.</li>"
+    if not isinstance(status, dict):
+        raise ValueError("dashboard: status deve ser objeto")
+    for key in ("projects", "agents", "recent_events", "reports",
+                "tasks_by_status", "approvals_by_status"):
+        if key not in status:
+            raise ValueError(f"dashboard: status sem '{key}'")
 
-    projects = items(status["projects"], lambda p: html.escape(f"{p['name']} — {p['repository']} ({p['authorized_branch']})"))
-    agents = items(status["agents"], lambda a: html.escape(f"{a['name']}: {a['responsibility']}"))
-    events = items(status["recent_events"], lambda e: html.escape(f"[{e['level']}] {e['message']}"))
-    reports = items(status["reports"], lambda r: html.escape(f"#{r['id']} {r['title']}"))
-    tasks = html.escape(json.dumps(status["tasks_by_status"], ensure_ascii=False))
-    approvals = html.escape(json.dumps(status["approvals_by_status"], ensure_ascii=False))
+    def report_id(report: dict) -> str:
+        value = report["id"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("dashboard: 'reports.id' deve ser inteiro")
+        return str(value)
+
+    projects = _items(
+        status, "projects", ("name", "repository", "authorized_branch"),
+        lambda p: (f"{_text(p['name'], 'projects.name')} — "
+                   f"{_text(p['repository'], 'projects.repository')} "
+                   f"({_text(p['authorized_branch'], 'projects.authorized_branch')})"))
+    agents = _items(
+        status, "agents", ("name", "responsibility"),
+        lambda a: (f"{_text(a['name'], 'agents.name')}: "
+                   f"{_text(a['responsibility'], 'agents.responsibility')}"))
+    events = _items(
+        status, "recent_events", ("level", "message"),
+        lambda e: (f"[{_text(e['level'], 'recent_events.level')}] "
+                   f"{_text(e['message'], 'recent_events.message')}"))
+    reports = _items(
+        status, "reports", ("id", "title"),
+        lambda r: f"#{report_id(r)} {_text(r['title'], 'reports.title')}")
+    tasks = _counts(status, "tasks_by_status")
+    approvals = _counts(status, "approvals_by_status")
     return f"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta name="referrer" content="no-referrer">
 <title>Lume Fábrica — Painel</title>
 <style>
 body{{font-family:system-ui,sans-serif;margin:2rem;line-height:1.5;background:#10131a;color:#eef1f6}}
