@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from .models import Project, Task
-from .security import assert_branch_writable, scan_path_for_secrets
+from .security import assert_branch_writable, redact_text, scan_path_for_secrets
 from .store import Store
 
 CYCLE = (
@@ -19,29 +19,74 @@ CYCLE = (
 )
 
 
-def analyze_project_path(root: Path) -> dict:
-    """Read-only analysis. Never modifies the target project."""
+_MARKER_NAMES = {"build.gradle", "build.gradle.kts", "settings.gradle",
+                 "settings.gradle.kts", "AndroidManifest.xml", "gradlew",
+                 "pyproject.toml"}
+
+
+def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
+    """Read-only analysis. Never modifies the target project.
+
+    Ignora por segmento RELATIVO à raiz (antes: caminho absoluto — projeto
+    sob uma pasta "build" era analisado como vazio), não conta symlink que
+    aponta p/ fora da raiz e nunca trunca em silêncio: acima de max_files
+    o resultado traz "truncated": True.
+    """
+    if isinstance(max_files, bool) or not isinstance(max_files, int) \
+            or not 1 <= max_files <= 1_000_000:
+        # Antes: 0/negativo truncava em silêncio, True/1.5 viravam teto
+        # implícito e texto vazava TypeError cru de comparação.
+        raise ValueError("max_files deve ser inteiro entre 1 e 1000000")
+    if not isinstance(root, (str, Path)) or not str(root).strip():
+        raise ValueError("root deve ser caminho não vazio")
+    root = Path(root)
     if not root.exists():
-        return {"exists": False, "path": str(root), "files": 0}
+        return {"exists": False, "path": redact_text(str(root)), "files": 0}
     ignored = {".git", ".gradle", "build", "node_modules", "__pycache__"}
     extensions: Counter[str] = Counter()
     markers: list[str] = []
     files = 0
-    for path in root.rglob("*"):
-        if any(part in ignored for part in path.parts) or not path.is_file():
+    symlinks_skipped = 0
+    truncated = False
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    candidates = [root] if root.is_file() else sorted(root.rglob("*"))
+    for path in candidates:
+        relative = Path(path.name) if path == root else path.relative_to(root)
+        if any(part in ignored for part in relative.parts):
             continue
+        try:
+            if path.is_symlink() and not path.resolve().is_relative_to(root_resolved):
+                symlinks_skipped += 1
+                continue
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        if files >= max_files:
+            truncated = True
+            break
         files += 1
-        extensions[path.suffix.lower() or "(sem extensão)"] += 1
-        if path.name in {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-                         "AndroidManifest.xml", "gradlew", "pyproject.toml"}:
-            markers.append(str(path.relative_to(root)))
+        extensions[redact_text(path.suffix.lower()) or "(sem extensão)"] += 1
+        if path.name in _MARKER_NAMES:
+            markers.append(redact_text(str(relative)))
     return {
         "exists": True,
-        "path": str(root),
+        # Caminho é texto livre gravado como evidência: segmento com
+        # segredo colado não pode sair cru no resultado/status.
+        "path": redact_text(str(root)),
         "files": files,
-        "extensions": dict(extensions.most_common(20)),
-        "android_markers": sorted(markers),
+        "extensions": dict(sorted(extensions.items(),
+                                   key=lambda item: (-item[1], item[0]))[:20]),
+        # Teto de marcadores: monorepo com milhares de build.gradle não
+        # pode gerar evidência ilimitada; corte é explícito.
+        "android_markers": sorted(markers)[:100],
+        "android_markers_truncated": len(markers) > 100,
         "is_android": any("AndroidManifest" in m or "gradle" in m for m in markers),
+        "truncated": truncated,
+        "symlinks_skipped": symlinks_skipped,
     }
 
 
@@ -56,7 +101,15 @@ class Orchestrator:
         APK publication and protected-branch changes become approval-gated tasks
         in later phases, never silent side effects.
         """
+        if not isinstance(cycle_id, str) or not cycle_id.strip() \
+                or len(cycle_id.strip()) > 100:
+            raise ValueError("cycle_id vazio ou maior que 100 caracteres")
+        cycle_id = cycle_id.strip()
         self.store.add_project(project)
+        # add_project normaliza (strip) ao gravar; usar o cadastro gravado,
+        # senão id/repository com espaços nas pontas quebravam create_task
+        # com KeyError DEPOIS de o projeto já ter sido inserido.
+        project = self.store.get_project(project.id.strip())
         ids: list[int] = []
         previous: int | None = None
         for agent_id, kind, title in CYCLE:
@@ -81,12 +134,19 @@ class Orchestrator:
         try:
             result = self._execute(task)
         except Exception as exc:  # preserve evidence, retry up to the configured limit
-            status = self.store.fail_task(task.id, f"{type(exc).__name__}: {exc}")
-            return {"ran": True, "task_id": task.id, "status": status.value, "error": str(exc)}
+            # Mensagem de exceção pode embutir caminho/comando com segredo;
+            # evidência de falha também é artefato compartilhável.
+            error = redact_text(f"{type(exc).__name__}: {exc}")
+            status = self.store.fail_task(task.id, error)
+            return {"ran": True, "task_id": task.id, "status": status.value, "error": error}
         self.store.complete_task(task.id, result)
         return {"ran": True, "task_id": task.id, "status": "done", "result": result}
 
     def run_until_idle(self, *, max_steps: int = 100) -> list[dict]:
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int) \
+                or max_steps < 1:
+            # 0/negativo devolvia [] silencioso, parecendo "fila vazia".
+            raise ValueError("max_steps deve ser inteiro >= 1")
         results = []
         for _ in range(max_steps):
             result = self.run_once()
@@ -119,24 +179,40 @@ class Orchestrator:
                     "protected_branches": ["main", "PLAY"]}
 
         if task.kind == "security-audit":
-            findings = scan_path_for_secrets(root) if root and root.exists() else []
-            return {"secret_findings": findings, "finding_count": len(findings)}
+            # Sem checkout (ou caminho inexistente/arquivo) NÃO é "0
+            # achados": nada foi varrido. scanned=False deixa a evidência
+            # honesta em vez de parecer auditoria limpa.
+            if root is None or not root.is_dir():
+                return {"scanned": False, "secret_findings": [], "finding_count": 0,
+                        "note": "Checkout local não disponível; varredura de segredos não executada."}
+            findings = [{**f, "path": redact_text(str(f.get("path", "")))}
+                        for f in scan_path_for_secrets(root)]
+            return {"scanned": True, "secret_findings": findings,
+                    "finding_count": len(findings)}
 
         if task.kind == "test-plan":
             return {"unit": "JUnit", "instrumented": "Espresso", "lint": "Android Lint",
-                    "static_analysis": "Detekt", "command": project.test_command or "(configurar por projeto)"}
+                    "static_analysis": "Detekt",
+                    "command": redact_text(project.test_command) or "(configurar por projeto)"}
 
         if task.kind == "build-plan":
             # Planning only in Phase 1: no APK is built or published automatically.
             assert_branch_writable(f"lume-fabrica/{project.id}")
-            return {"command": project.build_command or "./gradlew assembleDebug",
+            return {"command": redact_text(project.build_command) or "./gradlew assembleDebug",
                     "artifact": "APK Debug", "integrity": "SHA-256",
                     "publish_automatically": False}
 
         if task.kind == "report":
             status = self.store.status()
-            body = "# Relatório do ciclo\n\n```json\n" + json.dumps(status, ensure_ascii=False, indent=2) + "\n```\n"
-            report_id = self.store.add_report(project.id, f"Ciclo {project.name}", body)
+            # Relatório é artefato compartilhável: status traz texto livre
+            # (eventos, repositório) que pode conter segredo colado.
+            body = redact_text(
+                "# Relatório do ciclo\n\n```json\n"
+                + json.dumps(status, ensure_ascii=False, indent=2)
+                + "\n```\n")
+            # Título também aparece no status/painel: redigir como o corpo.
+            report_id = self.store.add_report(
+                project.id, redact_text(f"Ciclo {project.name}"), body)
             return {"report_id": report_id}
 
         raise ValueError(f"Tipo de tarefa desconhecido: {task.kind}")

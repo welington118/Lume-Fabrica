@@ -2,17 +2,45 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+import sys
 from pathlib import Path
 
 from .dashboard import render_dashboard
 from .models import Project
 from .orchestrator import Orchestrator, analyze_project_path
-from .security import scan_path_for_secrets, sha256_file
+from .security import redact_text, scan_path_for_secrets, sha256_file
 from .store import Store
 
 
+def _redacted(value):
+    # Saída da CLI é evidência compartilhável (log/relatório): status já
+    # redigia, mas approvals/add-project/init/sha256 imprimiam texto livre
+    # cru (decided_by, reason, nome, caminho) — segredo colado vazava.
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {redact_text(str(k)): _redacted(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redacted(v) for v in value]
+    return value
+
+
 def _print(value) -> None:
-    print(json.dumps(value, ensure_ascii=False, indent=2))
+    print(json.dumps(_redacted(value), ensure_ascii=False, indent=2,
+                     allow_nan=False))
+
+
+def _print_error(message: str) -> None:
+    print(json.dumps({"error": redact_text(str(message))},
+                     ensure_ascii=False), file=sys.stderr)
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("deve ser >= 1")
+    return number
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     cycle.add_argument("--cycle-id", required=True)
 
     run = sub.add_parser("run", help="Executa tarefas prontas até a fila ficar ociosa.")
-    run.add_argument("--max-steps", type=int, default=100)
+    run.add_argument("--max-steps", type=_positive_int, default=100)
 
     audit = sub.add_parser("audit", help="Analisa uma pasta em leitura e procura segredos.")
     audit.add_argument("path")
@@ -46,11 +74,26 @@ def main(argv: list[str] | None = None) -> int:
     dash = sub.add_parser("dashboard", help="Gera o painel HTML a partir do estado atual.")
     dash.add_argument("--output", default="dashboard.html")
 
+    sub.add_parser("approvals", help="Lista aprovações (pendentes e decididas).")
+    for name, help_text in (("approve", "Aprova uma ação aguardando decisão."),
+                            ("reject", "Rejeita: tarefa fica bloqueada."),
+                            ("retry", "Pede nova tentativa com motivo (teto de retries).")):
+        cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument("approval_id", type=int)
+        cmd.add_argument("--by", required=True, help="Quem decidiu (obrigatório).")
+        cmd.add_argument("--reason", default="", help="Motivo (obrigatório em reject/retry).")
+
     sha = sub.add_parser("sha256", help="Calcula o SHA-256 de um artefato.")
     sha.add_argument("path")
 
     args = parser.parse_args(argv)
-    store = Store(args.db)
+    try:
+        store = Store(args.db)
+    except (OSError, sqlite3.Error) as exc:
+        # sqlite3.Error (arquivo nao-banco, diretorio, trava) nao e
+        # OSError: sem isto vazava traceback rc=1 em vez de erro limpo.
+        _print_error(f"Banco inacessível: {exc}")
+        return 2
     try:
         orchestrator = Orchestrator(store)
         if args.command == "init":
@@ -63,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             project = Project(args.id, args.name, args.repository, args.branch,
                               args.path, args.test_command, args.build_command)
             store.add_project(project)
-            _print(project.__dict__)
+            _print(store.get_project(project.id.strip()).__dict__)
         elif args.command == "create-cycle":
             project = store.get_project(args.project)
             _print({"task_ids": orchestrator.create_cycle(project, cycle_id=args.cycle_id)})
@@ -71,14 +114,55 @@ def main(argv: list[str] | None = None) -> int:
             _print(orchestrator.run_until_idle(max_steps=args.max_steps))
         elif args.command == "audit":
             root = Path(args.path)
-            _print({"analysis": analyze_project_path(root),
-                    "secret_findings": scan_path_for_secrets(root) if root.exists() else []})
+            # scanned=False distingue "não varrido" de "varrido e limpo".
+            scanned = root.is_dir()
+            findings = scan_path_for_secrets(root) if scanned else []
+            _print({"analysis": analyze_project_path(root), "scanned": scanned,
+                    "secret_findings": findings})
+            # rc=1 (nao 0): auditoria com achado ou nao varrida nao pode
+            # passar verde no CI; JSON continua impresso p/ evidencia.
+            if not scanned or findings:
+                return 1
         elif args.command == "dashboard":
             output = Path(args.output)
+            # Painel é HTML: sem esta guarda, --output apontando p/ o
+            # próprio banco (ou qualquer arquivo) truncava o alvo e
+            # gravava HTML por cima, rc=0. Symlink idem (alvo oculto).
+            # Regerar um .html existente continua permitido.
+            if output.suffix.casefold() not in {".html", ".htm"}:
+                raise ValueError("dashboard: --output deve terminar em .html")
+            if output.is_symlink():
+                raise ValueError("dashboard: --output não pode ser symlink")
+            db_path = Path(args.db)
+            try:
+                same = output.resolve() == db_path.resolve() or (
+                    output.exists() and db_path.exists()
+                    and output.samefile(db_path))
+            except OSError:
+                same = False
+            if same:
+                raise ValueError("dashboard: --output não pode ser o banco")
             output.write_text(render_dashboard(store.status()), encoding="utf-8")
             _print({"dashboard": str(output)})
+        elif args.command == "approvals":
+            _print([{**a.__dict__, "status": a.status.value}
+                    for a in store.list_approvals()])
+        elif args.command in {"approve", "reject", "retry"}:
+            approval = store.decide_approval(
+                args.approval_id, args.command,
+                decided_by=args.by, reason=args.reason)
+            _print({**approval.__dict__, "status": approval.status.value,
+                    "task_status": store.get_task(approval.task_id).status.value})
         elif args.command == "sha256":
             _print({"path": args.path, "sha256": sha256_file(Path(args.path))})
+    except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
+        # Erro de uso/dado (projeto ou aprovacao inexistente, arquivo
+        # ausente, validacao): mensagem limpa, sem traceback, rc=2.
+        # PolicyError e RuntimeError e NAO entra aqui de proposito:
+        # violacao de politica deve aparecer como falha dura.
+        message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+        _print_error(str(message))
+        return 2
     finally:
         store.close()
     return 0
