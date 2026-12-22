@@ -196,7 +196,7 @@ class WorkspaceEvidenciaTest(unittest.TestCase):
         result = executor.execute(ExecutionRequest(
             task_id=1, instruction="ajustar", workdir=str(self.root),
             allow_unknown_cost=True, files=("a.txt",),
-            model="ollama_chat/modelo"))
+            model="ollama_chat/modelo", current_branch="dev/fabrica-local", target_branch="dev/fabrica-local"))
         # b.txt criado fora do escopo aprovado: resultado nao aceito,
         # mas a evidencia de arquivos continua completa e conhecida.
         self.assertEqual(result.status, ExecutionStatus.BLOCKED_POLICY)

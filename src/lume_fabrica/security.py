@@ -2153,6 +2153,38 @@ def assert_command_safe(command: str, *, approved: bool = False) -> None:
             raise PolicyError(f"Comando destrutivo bloqueado: {shown}")
 
 
+def instruction_command_warnings(instruction: str) -> tuple[str, ...]:
+    """Avisos (nunca bloqueio) p/ instrução que menciona comando perigoso.
+
+    A instrução vai como texto ao executor (ex.: aider --message); ela
+    pode legitimamente *mencionar* push/merge ao pedir código sobre
+    isso, então bloquear geraria falso positivo. O aviso só torna o
+    risco visível na aprovação/evidência: não bloqueia, não concede
+    permissão e não altera a semântica de ``approved`` (regra 3).
+    Retorna só categorias — nunca ecoa a instrução (pode ter segredo).
+    """
+    if not isinstance(instruction, str) or not instruction.strip():
+        return ()
+    warnings: list[str] = []
+    # git push p/ protegida cai nos padrões destrutivos do guarda de
+    # comando; no aviso ele merece a categoria de publicação.
+    if re.search(r"\bgit\s+push\b|\bgh\s+(?:pr\s+(?:merge|create)|"
+                 r"secret|workflow|release)\b", instruction,
+                 flags=re.IGNORECASE) or any(
+            re.search(p, instruction, flags=re.IGNORECASE)
+            for p in PUBLICATION_PATTERNS):
+        warnings.append("publicacao-merge-secret-workflow")
+    if _destructive_flag_use(instruction) or any(
+            re.search(p, instruction, flags=re.IGNORECASE)
+            for p in DESTRUCTIVE_PATTERNS):
+        warnings.append("comando-destrutivo")
+    try:
+        assert_implicit_destination_safe(instruction)
+    except PolicyError:
+        warnings.append("destino-implicito-ou-protegido")
+    return tuple(warnings)
+
+
 def scan_text_for_secrets(text: str) -> list[str]:
     findings = [name for name, pattern in SECRET_PATTERNS if pattern.search(text)]
     for match in _GENERIC_ASSIGNMENT.finditer(text):

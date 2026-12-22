@@ -79,11 +79,14 @@ class RunnerFailureTest(Base):
         kw.setdefault("isolation",
                       IsolationProof(True, True, "sandbox-fake-teste"))
         kw.setdefault("isolated_root", self.root)
+        kw.setdefault("changed_files", lambda _wd: ("ok.kt",))
         return AiderExecutor(runner=runner, which=lambda _: "/fake", **kw)
 
     def aider_request(self, **kw):
         kw.setdefault("files", ("ok.kt",))
         kw.setdefault("model", "ollama_chat/modelo")
+        kw.setdefault("current_branch", "dev/fabrica-local")
+        kw.setdefault("target_branch", "dev/fabrica-local")
         return self.request(**kw)
 
     def test_runner_oserror_vira_evidencia_failed(self):
@@ -105,7 +108,7 @@ class RunnerFailureTest(Base):
 
         result = self.aider(ok, changed_files=boom).execute(
             self.aider_request(allow_unknown_cost=True))
-        self.assertTrue(result.ok)
+        self.assertEqual(result.status, ExecutionStatus.BLOCKED_POLICY)
         self.assertFalse(result.evidence.files_changed_known)
         self.assertEqual(result.evidence.files_changed, ())
 

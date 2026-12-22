@@ -28,12 +28,16 @@ class ExecutorEvidenciaMalformadaTest(unittest.TestCase):
         kw.setdefault("requires_approval", False)
         kw.setdefault("files", ("a.txt",))
         kw.setdefault("model", "ollama_chat/modelo")
+        kw.setdefault("current_branch", "dev/fabrica-local")
+        kw.setdefault("target_branch", "dev/fabrica-local")
         return ExecutionRequest(1, "faz algo", self.wd, **kw)
 
     def aider(self, runner, **kw):
         kw.setdefault("isolation",
                       IsolationProof(True, True, "sandbox-fake-teste"))
         kw.setdefault("isolated_root", self.wd)
+        kw.setdefault("changed_files", lambda _wd: ("a.txt",))
+        kw.setdefault("which", lambda _: "/fake/aider")
         executor = AiderExecutor(runner=runner, **kw)
         executor.available = lambda: True
         return executor
@@ -57,6 +61,7 @@ class ExecutorEvidenciaMalformadaTest(unittest.TestCase):
         result = self.aider(
             lambda a, c, t, e=None: Proc(stdout="Cost: $0"),
             changed_files=lambda w: "abc.txt").execute(self.request())
+        self.assertEqual(result.status, ExecutionStatus.BLOCKED_POLICY)
         self.assertEqual(result.evidence.files_changed, ())
         self.assertFalse(result.evidence.files_changed_known)
         result = self.aider(

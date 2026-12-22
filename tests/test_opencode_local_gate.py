@@ -48,12 +48,15 @@ class OpenCodeLocalGateTest(unittest.TestCase):
         kw.setdefault("requires_approval", False)
         kw.setdefault("files", ("Main.kt",))
         kw.setdefault("model", "ollama/modelo-local")
+        kw.setdefault("current_branch", "dev/fabrica-local")
+        kw.setdefault("target_branch", "dev/fabrica-local")
         return ExecutionRequest(kw.pop("task_id", 1), "corrigir X",
                                 str(self.root), **kw)
 
     def opencode(self, runner=None, **kw):
         kw.setdefault("which", lambda _: "/fake/opencode")
         kw.setdefault("pinned_version", "1.2.3")
+        kw.setdefault("changed_files", lambda _wd: ("Main.kt",))
         return OpenCodeExecutor(runner=runner or FakeRunner(), **kw)
 
     def gated(self, runner=None, **kw):
@@ -143,7 +146,7 @@ class OpenCodeLocalGateTest(unittest.TestCase):
                 self.request(files=("Main.kt", "Outro.kt")))
         self.assertTrue(result.ok)
         argv, cwd, timeout, env = runner.calls[0]
-        self.assertEqual(argv, ("opencode", "run", "corrigir X",
+        self.assertEqual(argv, ("/fake/opencode", "run", "corrigir X",
                                 *OPENCODE_SAFE_FLAGS,
                                 "--model", "ollama/modelo-local",
                                 "--file", "Main.kt",

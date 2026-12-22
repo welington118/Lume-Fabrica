@@ -46,11 +46,14 @@ class AiderLocalGateTest(unittest.TestCase):
         kw.setdefault("requires_approval", False)
         kw.setdefault("files", ("Main.kt",))
         kw.setdefault("model", "ollama_chat/modelo-local")
+        kw.setdefault("current_branch", "dev/fabrica-local")
+        kw.setdefault("target_branch", "dev/fabrica-local")
         return ExecutionRequest(kw.pop("task_id", 1), "corrigir X",
                                 str(self.root), **kw)
 
     def aider(self, runner=None, **kw):
         kw.setdefault("which", lambda _: "/fake/aider")
+        kw.setdefault("changed_files", lambda _wd: ("Main.kt",))
         return AiderExecutor(runner=runner or FakeRunner(), **kw)
 
     def test_sem_isolamento_recusa_mesmo_com_optin_de_custo(self):
@@ -132,7 +135,7 @@ class AiderLocalGateTest(unittest.TestCase):
                                                         "Outro.kt")))
         self.assertTrue(result.ok)
         argv, cwd, timeout, env = runner.calls[0]
-        self.assertEqual(argv, ("aider", *AIDER_SAFE_FLAGS,
+        self.assertEqual(argv, ("/fake/aider", *AIDER_SAFE_FLAGS,
                                 "--model", "ollama_chat/modelo-local",
                                 "--message", "corrigir X",
                                 "Main.kt", "Outro.kt"))

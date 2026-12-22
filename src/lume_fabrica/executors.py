@@ -16,6 +16,9 @@ Design rules (zero-cost, evidence-first, no silent side effects):
   (``EXECUTOR_ENV_ALLOWLIST``): inheritance from the parent is never an
   option, a runner that cannot receive ``env`` is refused before spawn,
   and ``extra`` cannot inject keys or override HOME/PATH/endpoint.
+* Local aider/opencode gates require a changed-files provider and
+  known unprotected current/target branch context bound to approval;
+  the spawned argv[0] is the absolute binary resolved outside workdir.
 * Nothing here installs tools or publishes anything.  ``aider``/``opencode``
   adapters only build argv and delegate to an injectable ``runner``; when the
   binary is absent they report ``unavailable`` without spawning a process.
@@ -71,6 +74,12 @@ def redact(text: str) -> str:
     from .security import redact_text
 
     return redact_text(text or "")
+
+
+def _instruction_warnings(instruction: str) -> tuple[str, ...]:
+    from .security import instruction_command_warnings
+
+    return instruction_command_warnings(instruction)
 
 
 def _tail(text: str) -> str:
@@ -171,6 +180,25 @@ EXECUTOR_ENV_ALLOWLIST = frozenset(
      "XDG_CACHE_HOME", "XDG_DATA_HOME", *_ENV_EXTRA_ALLOWED))
 
 
+# LANG/LC_ALL/TZ são herdados só com valor bem-formado: locale pode
+# apontar p/ arquivo (``/caminho``, ``../``) e TZ aceita ``:arquivo`` —
+# valor malformado é descartado na montagem e bloqueia no spawn, nunca
+# chega ao executor (achado 7 da auditoria de integração 2026-12-22).
+_LOCALE_RE = re.compile(
+    r"^(?:C|POSIX|[a-z]{2,3}(?:_[A-Z]{2})?)"
+    r"(?:\.[A-Za-z0-9_-]+)?(?:@[A-Za-z0-9_-]+)?$")
+_TZ_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}$")
+
+
+def _valid_locale(value: str) -> bool:
+    return len(value) <= 64 and bool(_LOCALE_RE.match(value))
+
+
+def _valid_tz(value: str) -> bool:
+    return len(value) <= 64 and bool(_TZ_RE.match(value))
+
+
 def _clean_path(value: str) -> str:
     """PATH herdado sem entradas relativas/vazias (``.``/``bin`` no PATH
     deixaria a cópia isolada sequestrar o binário executado)."""
@@ -187,6 +215,11 @@ def clean_executor_environment(workdir: str,
            if isinstance(source.get(name), str) and source[name]
            and "\x00" not in source[name]}
     env["PATH"] = _clean_path(env.get("PATH", ""))
+    for name in ("LANG", "LC_ALL"):
+        if name in env and not _valid_locale(env[name]):
+            del env[name]
+    if "TZ" in env and not _valid_tz(env["TZ"]):
+        del env["TZ"]
     env.update({
         "HOME": workdir,
         "XDG_CONFIG_HOME": str(Path(workdir) / ".lume-config"),
@@ -230,6 +263,11 @@ def _environment_reason(env, workdir: str) -> str | None:
             return f"{name} divergente do valor fixo da Fábrica"
     if env.get("PATH") != _clean_path(env.get("PATH", "")):
         return "PATH do executor com entrada relativa/vazia"
+    for name in ("LANG", "LC_ALL"):
+        if name in env and not _valid_locale(env[name]):
+            return f"{name} do executor malformado"
+    if "TZ" in env and not _valid_tz(env["TZ"]):
+        return "TZ do executor malformado"
     return None
 
 
@@ -250,6 +288,8 @@ class ExecutionRequest:
     files: tuple[str, ...] = ()
     requires_approval: bool = True
     approval_action: str = "execute"
+    current_branch: str = ""
+    target_branch: str = ""
 
     def validate(self) -> None:
         # Tipos estritos: bool e subclasse de int e "false" (str) e truthy —
@@ -282,6 +322,17 @@ class ExecutionRequest:
                 or self.model.startswith("-"):
             # "--model --yes-always": modelo virando flag do executor.
             raise ValueError(f"model invalido: {self.model!r}")
+        from .security import PROTECTED_BRANCHES, normalize_branch
+        for field_name in ("current_branch", "target_branch"):
+            branch = getattr(self, field_name)
+            if not isinstance(branch, str) or branch.strip() != branch \
+                    or any(ch.isspace() or ord(ch) < 32 for ch in branch) \
+                    or branch.startswith("-") or ".." in branch:
+                raise ValueError(f"{field_name} invalida: {branch!r}")
+            if branch and normalize_branch(branch) in PROTECTED_BRANCHES:
+                raise ValueError(
+                    f"{field_name} protegida nao e destino de executor: "
+                    f"{branch!r}")
         if not isinstance(self.workdir, str) or not Path(self.workdir).is_dir():
             raise ValueError(f"workdir inexistente: {self.workdir}")
         workdir_resolved = Path(self.workdir).resolve()
@@ -311,6 +362,11 @@ class ExecutionRequest:
             # aprovacao p/ custo zero nao pode ser reusada com este opt-in.
             "allow_unknown_cost": self.allow_unknown_cost,
             "approval_action": self.approval_action,
+            # Aviso != bloqueio e != permissão: instrução que menciona
+            # comando perigoso fica visível p/ quem aprova.
+            "instruction_warnings": list(_instruction_warnings(self.instruction)),
+            "current_branch": self.current_branch,
+            "target_branch": self.target_branch,
         }
 
 
@@ -329,11 +385,13 @@ class ExecutionEvidence:
     cost_source: str                  # "zero" | "reported" | "unknown" | "not_run"
     files_changed: tuple[str, ...] = ()
     files_changed_known: bool = False
+    instruction_warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         data = dict(self.__dict__)
         data["command"] = list(self.command)
         data["files_changed"] = list(self.files_changed)
+        data["instruction_warnings"] = list(self.instruction_warnings)
         return data
 
 
@@ -494,8 +552,27 @@ class SubprocessExecutor:
         self._which = which
         self._changed_files = changed_files
 
+    def resolved_binary(self, workdir: str | None = None) -> str | None:
+        """argv[0] absoluto resolvido fora da cópia: PATH da cópia ou
+        binário plantado no workdir nunca sequestra a execução."""
+        try:
+            resolved = self._which(self.binary)
+        except Exception:
+            return None
+        if not isinstance(resolved, str) or not resolved \
+                or "\x00" in resolved or not Path(resolved).is_absolute():
+            return None
+        if workdir is not None:
+            try:
+                if Path(resolved).resolve().is_relative_to(
+                        Path(workdir).resolve()):
+                    return None
+            except (OSError, RuntimeError):
+                return None
+        return resolved
+
     def available(self) -> bool:
-        return self._which(self.binary) is not None
+        return self.resolved_binary() is not None
 
     def build_command(self, request: ExecutionRequest) -> tuple[str, ...]:
         raise NotImplementedError
@@ -532,6 +609,11 @@ class SubprocessExecutor:
         blocked = self.preflight(request)
         if blocked is not None:
             return blocked
+        if self.resolved_binary(request.workdir) is None:
+            return _blocked(
+                self.name, ExecutionStatus.BLOCKED_POLICY,
+                f"Binário '{self.binary}' sem caminho absoluto fora do "
+                "workdir; nada foi executado.")
         argv = self.build_command(request)
         env = self.build_environment(request)
         reason = _environment_reason(env, request.workdir)
@@ -630,9 +712,47 @@ def _is_sensitive_scope_file(name: str) -> bool:
             or base.startswith(("id_rsa", "id_ed25519", "id_ecdsa")))
 
 
+COPY_CONFIG_HAZARDS = frozenset({
+    ".aider.conf", ".aider.conf.yml", ".aider.conf.yaml",
+    "aider.conf.yml", "aider.conf.yaml", ".aiderignore",
+    "opencode.json", "opencode.jsonc", ".opencode.json",
+    ".opencode.jsonc", ".gitmodules",
+})
+
+
+def find_copy_config_hazards(root: str | Path) -> tuple[str, ...]:
+    """Varre a cópia isolada (sem seguir symlink) atrás de config que o
+    executor leria sozinho: aider/opencode podem apontar provider pago,
+    shell/MCP e permissões; ``.git/config`` pode trazer remote/credencial
+    e hooks.  Presença = bloquear (neutralizar apagando/reescrevendo
+    destruiria evidência e poderia ser revertido pelo próprio executor).
+    Varredura limitada: árvore grande demais também bloqueia."""
+    root = Path(root)
+    hazards: list[str] = []
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        seen += len(dirnames) + len(filenames)
+        if seen > 20000:
+            hazards.append("<arvore-grande-demais-para-varrer>")
+            break
+        rel_dir = Path(dirpath).relative_to(root)
+        for name in list(dirnames):
+            low = name.lower()
+            if low in {".git", ".opencode"}:
+                hazards.append(str(rel_dir / name))
+                dirnames.remove(name)
+        for name in filenames:
+            low = name.lower()
+            if low in COPY_CONFIG_HAZARDS or low == ".env" \
+                    or low.startswith(".env."):
+                hazards.append(str(rel_dir / name))
+    return tuple(sorted(hazards))
+
+
 def _local_gate_reason(isolation: IsolationProof | None,
                        isolated_root: str | Path | None,
-                       request: ExecutionRequest) -> str | None:
+                       request: ExecutionRequest,
+                       changed_files=None) -> str | None:
     """Gate eliminatório comum aider/opencode: isolamento provado +
     workdir exatamente a cópia isolada declarada + escopo de arquivos
     regular/existente/não sensível dentro da cópia.  Devolve o motivo da
@@ -640,16 +760,27 @@ def _local_gate_reason(isolation: IsolationProof | None,
     if isolation is None or not isolation.proven:
         return ("isolamento de processo/rede não provado (critério "
                 "eliminatório; cópia de arquivos não é sandbox)")
+    if not callable(changed_files):
+        return ("provider changed_files obrigatório no gate local "
+                "(sem evidência de diff o escopo não é verificável)")
+    if not request.current_branch or not request.target_branch:
+        return ("contexto de branch obrigatório: current_branch e "
+                "target_branch conhecidos e não protegidos")
     if isolated_root is None:
         return "cópia isolada não declarada (isolated_root)"
     root = Path(isolated_root)
     if not root.is_dir() or root.resolve() != Path(request.workdir).resolve():
         return "workdir não é exatamente a cópia isolada declarada"
+    root_resolved = root.resolve()
+    hazards = find_copy_config_hazards(root_resolved)
+    if hazards:
+        return ("config dentro da cópia isolada pode redirecionar o "
+                "executor (provider/shell/remote): "
+                + ", ".join(hazards[:5]))
     if not request.files:
         return "escopo vazio: files do request é o limite de edição"
     if len(set(request.files)) != len(request.files):
         return "arquivo duplicado no escopo"
-    root_resolved = root.resolve()
     for name in request.files:
         if _is_sensitive_scope_file(name):
             return f"arquivo sensível fora do escopo: {name}"
@@ -674,6 +805,11 @@ def _scope_postcheck(name: str, result: ExecutionResult,
     """Pós-checagem de escopo: evidência conhecida com arquivo alterado
     fora de request.files (criado inclusive) não é aceita — mesmo dentro
     da cópia descartável."""
+    if result.ok and not result.evidence.files_changed_known:
+        return ExecutionResult(
+            ExecutionStatus.BLOCKED_POLICY, result.evidence,
+            f"{name} sem evidência conhecida de arquivos alterados; "
+            "resultado não aceito (cópia é descartável).")
     if result.ok and result.evidence.files_changed_known:
         outside = sorted(set(result.evidence.files_changed)
                          - set(request.files))
@@ -711,7 +847,8 @@ class AiderExecutor(SubprocessExecutor):
         self._isolated_root = isolated_root
 
     def build_command(self, request: ExecutionRequest) -> tuple[str, ...]:
-        return ("aider", *AIDER_SAFE_FLAGS,
+        return (self.resolved_binary(request.workdir) or self.binary,
+                *AIDER_SAFE_FLAGS,
                 "--model", request.model,
                 "--message", request.instruction,
                 *request.files)
@@ -721,7 +858,7 @@ class AiderExecutor(SubprocessExecutor):
 
     def preflight(self, request: ExecutionRequest) -> ExecutionResult | None:
         reason = (_local_gate_reason(self._isolation, self._isolated_root,
-                                     request)
+                                     request, self._changed_files)
                   or _local_model_reason(request.model,
                                          AIDER_LOCAL_MODEL_PREFIX))
         if reason is not None:
@@ -818,7 +955,8 @@ class OpenCodeExecutor(SubprocessExecutor):
         self._pinned_version = pinned_version
 
     def build_command(self, request: ExecutionRequest) -> tuple[str, ...]:
-        argv = ["opencode", "run", request.instruction,
+        argv = [self.resolved_binary(request.workdir) or self.binary,
+                "run", request.instruction,
                 *OPENCODE_SAFE_FLAGS,
                 "--model", request.model]
         for name in request.files:
@@ -830,7 +968,7 @@ class OpenCodeExecutor(SubprocessExecutor):
 
     def preflight(self, request: ExecutionRequest) -> ExecutionResult | None:
         reason = _local_gate_reason(self._isolation, self._isolated_root,
-                                    request)
+                                    request, self._changed_files)
         if reason is None and not _PINNED_VERSION_RE.match(
                 self._pinned_version or ""):
             reason = ("versão do opencode não pinada "
@@ -896,6 +1034,17 @@ def make_executor(name: str, **kwargs) -> ExecutorAdapter:
     return EXECUTORS[name](**kwargs)
 
 
+def _with_instruction_warnings(result: ExecutionResult,
+                               request: ExecutionRequest) -> ExecutionResult:
+    warnings = _instruction_warnings(request.instruction)
+    if not warnings or result.evidence.instruction_warnings == warnings:
+        return result
+    from dataclasses import replace
+
+    return replace(result, evidence=replace(
+        result.evidence, instruction_warnings=warnings))
+
+
 def run_gated(store, adapter: ExecutorAdapter,
               request: ExecutionRequest) -> ExecutionResult:
     """Approval gate in front of any adapter.
@@ -933,9 +1082,9 @@ def run_gated(store, adapter: ExecutorAdapter,
         if approval is None:
             approval_id = store.request_approval(
                 request.task_id, request.approval_action, payload=payload)
-            return _blocked(
+            return _with_instruction_warnings(_blocked(
                 adapter.name, ExecutionStatus.WAITING_APPROVAL,
                 f"Aguardando aprovação humana #{approval_id} para "
-                f"'{request.approval_action}'; nada foi executado.")
+                f"'{request.approval_action}'; nada foi executado."), request)
         store.consume_approval(approval.id)
-    return adapter.execute(request)
+    return _with_instruction_warnings(adapter.execute(request), request)

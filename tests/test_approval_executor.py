@@ -46,7 +46,7 @@ class Base(unittest.TestCase):
 
     def request(self, **kw):
         return ExecutionRequest(task_id=self.task_id, instruction="corrigir X",
-                                workdir=str(self.root), **kw)
+                                workdir=str(self.root), **{"current_branch":"dev/fabrica-local","target_branch":"dev/fabrica-local",**kw})
 
 
 class ApprovalFlowTest(Base):
@@ -168,14 +168,14 @@ class ExecutorContractTest(Base):
         aider = AiderExecutor(
             runner=runner, which=lambda _: "/fake/aider",
             isolation=IsolationProof(True, True, "sandbox-fake-teste"),
-            isolated_root=self.root)
+            isolated_root=self.root, changed_files=lambda _wd: ("Main.kt",))
         result = aider.execute(self.request(
             allow_unknown_cost=True, files=("Main.kt",),
             model="ollama_chat/modelo"))
         self.assertTrue(result.ok)
         argv, cwd, timeout, _env = runner.calls[0]
         self.assertEqual(argv, (
-            "aider", "--no-auto-commits", "--no-dirty-commits",
+            "/fake/aider", "--no-auto-commits", "--no-dirty-commits",
             "--no-suggest-shell-commands", "--analytics-disable",
             "--no-check-update", "--model", "ollama_chat/modelo",
             "--message", "corrigir X", "Main.kt"))
@@ -191,7 +191,7 @@ class ExecutorContractTest(Base):
         return OpenCodeExecutor(
             runner=runner, which=lambda _: "/fake/opencode",
             isolation=IsolationProof(True, True, "sandbox-fake-teste"),
-            isolated_root=self.root, pinned_version="1.0.0")
+            isolated_root=self.root, pinned_version="1.0.0", changed_files=lambda _wd: ("Main.kt",))
 
     def test_reported_cost_above_limit_is_not_accepted(self):
         runner = FakeRunner(stdout="Total cost: $1.25")
@@ -220,7 +220,7 @@ class ExecutorContractTest(Base):
         self.assertIsNone(result.evidence.exit_code)
         self.assertEqual(result.evidence.stdout_tail, "parcial")
         argv, _, timeout, _env = runner.calls[0]
-        self.assertEqual(argv, ("opencode", "run", "corrigir X",
+        self.assertEqual(argv, ("/fake/opencode", "run", "corrigir X",
                                 "--standalone", "--format", "json",
                                 "--model", "ollama/modelo-local",
                                 "--file", "Main.kt"))

@@ -32,12 +32,15 @@ class EnvAllowlistTest(unittest.TestCase):
         kw.setdefault("allow_unknown_cost", True)
         kw.setdefault("files", ("Main.kt",))
         kw.setdefault("model", "ollama_chat/modelo-local")
+        kw.setdefault("current_branch", "dev/fabrica-local")
+        kw.setdefault("target_branch", "dev/fabrica-local")
         return ExecutionRequest(1, "corrigir X", str(self.root), **kw)
 
     def aider(self, runner, **kw):
         kw.setdefault("isolation",
                       IsolationProof(True, True, "sandbox-fake-teste"))
         kw.setdefault("isolated_root", self.root)
+        kw.setdefault("changed_files", lambda _wd: ("Main.kt",))
         return AiderExecutor(runner=runner, which=lambda _: "/fake", **kw)
 
     def test_runner_3_args_recusado_sem_spawn(self):
@@ -128,7 +131,7 @@ class EnvAllowlistTest(unittest.TestCase):
 
         rogue = Rogue(runner=runner, which=lambda _: "/fake",
                       isolation=IsolationProof(True, True, "fake"),
-                      isolated_root=self.root)
+                      isolated_root=self.root, changed_files=lambda _wd: ("Main.kt",))
         result = rogue.execute(self.request())
         self.assertEqual(result.status, ExecutionStatus.BLOCKED_POLICY)
         self.assertIn("GITHUB_TOKEN", result.error)
