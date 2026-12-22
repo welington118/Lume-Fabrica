@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 
 from lume_fabrica.executors import (
-    AiderExecutor, ExecutionRequest, ExecutionStatus, MockExecutor,
-    MockOutcome, run_gated)
+    AiderExecutor, ExecutionRequest, ExecutionStatus, IsolationProof,
+    MockExecutor, MockOutcome, run_gated)
 from lume_fabrica.models import Project
 from lume_fabrica.store import Store
 
@@ -21,19 +21,25 @@ class ExecutorEvidenciaMalformadaTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.wd = self.tmp.name
+        Path(self.wd, "a.txt").write_text("x")
 
     def request(self, **kw):
         kw.setdefault("allow_unknown_cost", True)
         kw.setdefault("requires_approval", False)
+        kw.setdefault("files", ("a.txt",))
+        kw.setdefault("model", "ollama_chat/modelo")
         return ExecutionRequest(1, "faz algo", self.wd, **kw)
 
     def aider(self, runner, **kw):
+        kw.setdefault("isolation",
+                      IsolationProof(True, True, "sandbox-fake-teste"))
+        kw.setdefault("isolated_root", self.wd)
         executor = AiderExecutor(runner=runner, **kw)
         executor.available = lambda: True
         return executor
 
     def test_timeout_bytes_invalidos_nao_quebra_evidencia(self):
-        def runner(argv, cwd, timeout):
+        def runner(argv, cwd, timeout, env=None):
             raise subprocess.TimeoutExpired(
                 argv, timeout, output=b"\xff\xfe ok", stderr=b"\xff")
         result = self.aider(runner).execute(self.request())
@@ -42,26 +48,26 @@ class ExecutorEvidenciaMalformadaTest(unittest.TestCase):
 
     def test_runner_malformado_nao_vira_sucesso(self):
         result = self.aider(
-            lambda a, c, t: Proc(returncode="0", stdout=None)).execute(
+            lambda a, c, t, e=None: Proc(returncode="0", stdout=None)).execute(
                 self.request())
         self.assertEqual(result.status, ExecutionStatus.FAILED)
         self.assertIsNone(result.evidence.exit_code)
 
     def test_changed_files_string_e_segredo(self):
         result = self.aider(
-            lambda a, c, t: Proc(stdout="Cost: $0"),
+            lambda a, c, t, e=None: Proc(stdout="Cost: $0"),
             changed_files=lambda w: "abc.txt").execute(self.request())
         self.assertEqual(result.evidence.files_changed, ())
         self.assertFalse(result.evidence.files_changed_known)
         result = self.aider(
-            lambda a, c, t: Proc(stdout="Cost: $0"),
+            lambda a, c, t, e=None: Proc(stdout="Cost: $0"),
             changed_files=lambda w: ("api_" + "key=ficticio123.txt",)).execute(
                 self.request())
         self.assertNotIn("ficticio123", result.evidence.files_changed[0])
 
     def test_custo_gigante_bloqueia_sem_inf_na_evidencia(self):
         result = self.aider(
-            lambda a, c, t: Proc(stdout="Cost: $" + "9" * 400)).execute(
+            lambda a, c, t, e=None: Proc(stdout="Cost: $" + "9" * 400)).execute(
                 self.request(max_cost_usd=10))
         self.assertEqual(result.status, ExecutionStatus.BLOCKED_COST)
         self.assertIsNone(result.evidence.cost_usd)
