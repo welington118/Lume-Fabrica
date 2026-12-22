@@ -8,8 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from lume_fabrica.executors import (
-    AiderExecutor, ExecutionRequest, ExecutionStatus, MockExecutor,
-    MockOutcome, redact, run_gated)
+    AiderExecutor, ExecutionRequest, ExecutionStatus, IsolationProof,
+    MockExecutor, MockOutcome, redact, run_gated)
 from lume_fabrica.models import ApprovalStatus, Project
 from lume_fabrica.store import Store
 
@@ -76,27 +76,35 @@ class CostAndRedactTest(Base):
 
 class RunnerFailureTest(Base):
     def aider(self, runner, **kw):
+        kw.setdefault("isolation",
+                      IsolationProof(True, True, "sandbox-fake-teste"))
+        kw.setdefault("isolated_root", self.root)
         return AiderExecutor(runner=runner, which=lambda _: "/fake", **kw)
 
+    def aider_request(self, **kw):
+        kw.setdefault("files", ("ok.kt",))
+        kw.setdefault("model", "ollama_chat/modelo")
+        return self.request(**kw)
+
     def test_runner_oserror_vira_evidencia_failed(self):
-        def boom(argv, cwd, timeout):
+        def boom(argv, cwd, timeout, env=None):
             raise PermissionError("sem permissao")
 
         result = self.aider(boom).execute(
-            self.request(allow_unknown_cost=True))
+            self.aider_request(allow_unknown_cost=True))
         self.assertEqual(result.status, ExecutionStatus.FAILED)
         self.assertIsNone(result.evidence.exit_code)
         self.assertIn("PermissionError", result.evidence.stderr_tail)
 
     def test_changed_files_oserror_preserva_evidencia(self):
-        def ok(argv, cwd, timeout):
+        def ok(argv, cwd, timeout, env=None):
             return subprocess.CompletedProcess(argv, 0, "feito", "")
 
         def boom(_workdir):
             raise OSError("git falhou")
 
         result = self.aider(ok, changed_files=boom).execute(
-            self.request(allow_unknown_cost=True))
+            self.aider_request(allow_unknown_cost=True))
         self.assertTrue(result.ok)
         self.assertFalse(result.evidence.files_changed_known)
         self.assertEqual(result.evidence.files_changed, ())
