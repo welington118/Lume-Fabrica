@@ -8,8 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from lume_fabrica.executors import (
-    AiderExecutor, ExecutionRequest, ExecutionStatus, MockExecutor,
-    MockOutcome, OpenCodeExecutor, make_executor, run_gated)
+    AiderExecutor, ExecutionRequest, ExecutionStatus, IsolationProof,
+    MockExecutor, MockOutcome, OpenCodeExecutor, make_executor, run_gated)
 from lume_fabrica.models import ApprovalStatus, Project, TaskStatus
 from lume_fabrica.store import Store
 
@@ -20,8 +20,8 @@ class FakeRunner:
         self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
         self.timeout = timeout
 
-    def __call__(self, argv, cwd, timeout):
-        self.calls.append((argv, cwd, timeout))
+    def __call__(self, argv, cwd, timeout, env=None):
+        self.calls.append((argv, cwd, timeout, env))
         if self.timeout:
             raise subprocess.TimeoutExpired(argv, timeout, output="parcial")
         return subprocess.CompletedProcess(argv, self.returncode,
@@ -163,13 +163,22 @@ class ExecutorContractTest(Base):
         self.assertEqual(result.evidence.cost_source, "not_run")
 
     def test_aider_argv_no_shell_no_autocommit_and_cost_parsed(self):
-        runner = FakeRunner(stdout="done. Cost: $0.00 token=segredo123")
-        aider = AiderExecutor(runner=runner, which=lambda _: "/fake/aider")
+        (self.root / "Main.kt").write_text("x")
+        runner = FakeRunner(stdout="done. Cost: $0.00 token=" + "segredo123")
+        aider = AiderExecutor(
+            runner=runner, which=lambda _: "/fake/aider",
+            isolation=IsolationProof(True, True, "sandbox-fake-teste"),
+            isolated_root=self.root)
         result = aider.execute(self.request(
-            allow_unknown_cost=True, files=("Main.kt",), model="local/modelo"))
+            allow_unknown_cost=True, files=("Main.kt",),
+            model="ollama_chat/modelo"))
         self.assertTrue(result.ok)
-        argv, cwd, timeout = runner.calls[0]
-        self.assertEqual(argv[:3], ("aider", "--no-auto-commits", "--message"))
+        argv, cwd, timeout, _env = runner.calls[0]
+        self.assertEqual(argv, (
+            "aider", "--no-auto-commits", "--no-dirty-commits",
+            "--no-suggest-shell-commands", "--analytics-disable",
+            "--no-check-update", "--model", "ollama_chat/modelo",
+            "--message", "corrigir X", "Main.kt"))
         self.assertNotIn("--yes-always", argv)
         self.assertEqual(argv[-1], "Main.kt")
         self.assertEqual(result.evidence.cost_usd, 0.0)
@@ -177,12 +186,19 @@ class ExecutorContractTest(Base):
         self.assertNotIn("segredo123", result.evidence.stdout_tail)
         self.assertIn("[REDACTED]", result.evidence.stdout_tail)
 
+    def gated_opencode(self, runner):
+        (self.root / "Main.kt").write_text("x")
+        return OpenCodeExecutor(
+            runner=runner, which=lambda _: "/fake/opencode",
+            isolation=IsolationProof(True, True, "sandbox-fake-teste"),
+            isolated_root=self.root, pinned_version="1.0.0")
+
     def test_reported_cost_above_limit_is_not_accepted(self):
         runner = FakeRunner(stdout="Total cost: $1.25")
-        opencode = OpenCodeExecutor(runner=runner,
-                                    which=lambda _: "/fake/opencode")
-        result = opencode.execute(self.request(allow_unknown_cost=True,
-                                               max_cost_usd=0.0))
+        opencode = self.gated_opencode(runner)
+        result = opencode.execute(self.request(
+            allow_unknown_cost=True, max_cost_usd=0.0,
+            files=("Main.kt",), model="ollama/modelo-local"))
         self.assertEqual(result.status, ExecutionStatus.BLOCKED_COST)
         self.assertEqual(result.evidence.cost_usd, 1.25)
 
@@ -195,16 +211,20 @@ class ExecutorContractTest(Base):
 
     def test_opencode_argv_and_timeout_evidence(self):
         runner = FakeRunner(timeout=True)
-        opencode = OpenCodeExecutor(runner=runner,
-                                    which=lambda _: "/fake/opencode")
-        result = opencode.execute(self.request(allow_unknown_cost=True,
-                                               timeout_seconds=30))
+        opencode = self.gated_opencode(runner)
+        result = opencode.execute(self.request(
+            allow_unknown_cost=True, timeout_seconds=30,
+            files=("Main.kt",), model="ollama/modelo-local"))
         self.assertEqual(result.status, ExecutionStatus.TIMEOUT)
         self.assertTrue(result.evidence.timed_out)
         self.assertIsNone(result.evidence.exit_code)
         self.assertEqual(result.evidence.stdout_tail, "parcial")
-        argv, _, timeout = runner.calls[0]
-        self.assertEqual(argv, ("opencode", "run", "corrigir X"))
+        argv, _, timeout, _env = runner.calls[0]
+        self.assertEqual(argv, ("opencode", "run", "corrigir X",
+                                "--standalone", "--format", "json",
+                                "--model", "ollama/modelo-local",
+                                "--file", "Main.kt"))
+        self.assertNotIn("--auto", argv)
         self.assertEqual(timeout, 30)
 
     def test_request_validation(self):
