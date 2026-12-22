@@ -35,13 +35,12 @@ custo. **Custo desconhecido é `None`, nunca zero disfarçado**
 - **Timeout obrigatório** 1–3600 s; timeout vira evidência com saída parcial.
 - **Sem shell:** argv tupla; arquivos fora do workdir são rejeitados.
 - **mock:** determinístico, sem subprocesso, custo zero — testes e dry-run.
-- **aider:** `aider --no-auto-commits --message <instrução> [--model M]
-  [arquivos]` — sem auto-commit e sem `--yes-always` (commit/PR continuam
-  atrás da aprovação; prompt humano estoura no timeout, não é auto-aprovado).
-- **opencode:** `opencode run <instrução> [--model M]`.
-- Binário ausente ⇒ `unavailable`, nada é instalado. **As flags de
-  aider/opencode não foram verificadas contra versão instalada** (não foram
-  instalados); conferir `--help` antes do primeiro uso real.
+- **aider:** adapter local fiel e fail-closed (detalhe abaixo).
+- **opencode:** adapter local fiel e fail-closed (detalhe abaixo).
+- Binário ausente ⇒ `unavailable`, nada é instalado. Flags/permissões
+  conferidas na documentação oficial em 2026-12-22; **nenhum dos dois
+  foi instalado/executado** — conferir `--help`/config da versão pinada
+  antes do primeiro uso real autorizado.
 - `run_gated(store, adapter, request)`: sem aprovação consumível para
   action+payload exatos, solicita aprovação e retorna `waiting_approval`
   sem executar; com aprovação, consome e executa uma vez.
@@ -123,3 +122,118 @@ Limite honesto: é SIMULAÇÃO de pipeline, não compilação Android — não
 prova que o projeto compila, não gera APK instalável, não executa
 Gradle/SDK/testes e não publica nada. Compilação real continua exigindo
 executor/SDK aprovado e autorização de Welington.
+
+## Adapter aider local fiel (`AiderExecutor`, 2026-12-22)
+
+Primeiro executor real desenhado a partir da comparação oficial de
+executores (aider Apache-2.0, menor superfície), ainda **sem instalar
+nem executar** nada. Argv exato, sem shell e sem `--yes-always`
+(prompt de confirmação estoura no timeout em vez de auto-aprovar
+criar/adicionar arquivo fora do escopo):
+
+```text
+aider --no-auto-commits --no-dirty-commits --no-suggest-shell-commands
+      --analytics-disable --no-check-update
+      --model ollama_chat/<modelo-local> --message <instrução> <files...>
+```
+
+Gate eliminatório (`preflight`, antes de spawnar e antes de pedir/
+consumir aprovação no `run_gated` — decisão humana não fura o
+critério): sem `IsolationProof` com processo isolado E rede isolada E
+referência de evidência de quem montou o sandbox, recusa com
+`blocked_policy` mesmo com opt-in de custo. Cópia de arquivos não é
+sandbox. Também recusa: workdir diferente da cópia isolada declarada
+(`isolated_root`), modelo que não seja local `ollama_chat/<modelo>`
+(sem provider pago nem fallback remoto), escopo vazio/duplicado e
+arquivo do escopo sensível, symlink, diretório ou inexistente na
+cópia. Escopo de edição = somente `ExecutionRequest.files`; se a
+evidência de arquivos alterados é conhecida e algo fora do escopo
+mudou (criado inclusive), o resultado não é aceito
+(`blocked_policy`, evidência preservada, cópia descartável).
+Ambiente limpo por allowlist (`clean_aider_environment`): só
+PATH/LANG/LC_ALL/TZ herdados, HOME/XDG dentro da cópia (sem
+`.aider.conf`/`.env` do usuário), único endpoint
+`OLLAMA_API_BASE=http://127.0.0.1:11434`, sem chave de provider pago,
+token git/SSH/cloud nem identidade git. Binário ausente ⇒
+`unavailable` honesto, nada é instalado. Custo segue `METERED` no
+contrato: modelo local é exigência de política, mas custo zero só é
+declarado com evidência da execução.
+
+Limite honesto: adapter pronto não é autonomia — aider não instalado,
+modelo local não baixado, isolamento de processo/rede ainda não
+existe nesta máquina (por isso o gate recusa hoje), qualidade de
+edição de modelo local pequeno não provada e flags a reconferir no
+`--help` da versão pinada. Instalar/usar continua decisão e
+autorização separada de Welington; esta mudança é só local e não vai
+para a branch escopo A sem nova autorização.
+
+## Probe de isolamento bubblewrap (`isolation_probe.py`, 2026-12-22)
+
+Código do desenho de isolamento (bubblewrap primário): monta o argv
+exato (`--unshare-all --disable-userns --die-with-parent
+--new-session --clearenv`, ambiente só allowlist, sistema read-only,
+cópia isolada como único `/work` rw, socket Unix do modelo como único
+canal, **sem `--share-net` nunca**, sem bind do HOME real), prepara
+canários irmão/HOME (conteúdo aleatório, só hash entra no relatório),
+script interno com os 10 testes negativos/positivo (canários
+ausentes, escrita fora negada, symlink p/ fora ausente, rede externa/
+DNS negados, loopback do host negado, canal do modelo ok, processos
+do host invisíveis, ambiente/sockets limpos, userns/mount negados,
+escrita dentro ok) e inodes de namespace dentro vs. fora.
+`run_isolation_probe` usa runner injetável, grava relatório JSON
+estruturado (argv + hash, checks, namespaces, hashes dos canários
+antes/depois, timestamp America/Sao_Paulo, vínculo de uso único
+cópia+argv do executor+relatório) e só gera `IsolationProof` com
+tudo verde — qualquer check vermelho, namespace igual ao host,
+canário alterado, saída malformada, timeout ou exceção é
+fail-closed sem prova.
+
+Limite honesto: nesta rodada o probe foi testado só com runner
+falso — bubblewrap **não foi executado**, nenhum sandbox real foi
+montado e nenhuma prova real existe ainda. A primeira execução real
+(`subprocess_runner`) exige autorização específica de Welington,
+assim como instalar aider/modelo. Esta mudança é só local e não vai
+para a branch escopo A sem nova autorização.
+
+## Adapter opencode local fiel (`OpenCodeExecutor`, 2026-12-22)
+
+Segundo executor da comparação oficial (opencode MIT), ainda **sem
+instalar nem executar** nada. Argv exato, sem shell e sem `--auto`
+(que autoaprova tudo que não estiver explicitamente negado):
+
+```text
+opencode run <instrução> --standalone --format json
+         --model ollama/<modelo-local> --file <arquivo>...
+```
+
+Mesmo gate eliminatório do aider (`preflight`, antes de spawnar e
+antes de pedir/consumir aprovação): sem `IsolationProof` com processo
+isolado E rede isolada E evidência, recusa com `blocked_policy` mesmo
+com opt-in de custo. Também recusa: workdir diferente da cópia isolada
+declarada, versão não pinada (`pinned_version='X.Y.Z'` obrigatório —
+linhas v1/v2 mudam flag/config), modelo que não seja local
+`ollama/<modelo>` (sem provider pago/free tier nem fallback remoto),
+escopo vazio/duplicado e arquivo sensível, symlink, diretório ou
+inexistente na cópia. Como a política padrão do opencode permite
+`external_directory` e shell amplo, a Fábrica gera a config de
+permissões **deny-first** (`opencode_permission_config`): tudo negado
+por padrão (inclusive MCP/ferramenta fora da lista), `bash`,
+`external_directory`, webfetch/websearch/codesearch, task, skill e
+LSP negados, leitura liberada dentro da cópia e `edit` só nos
+arquivos do escopo aprovado. A config vai por ambiente limpo
+allowlist (`clean_opencode_environment`, sem chave paga/token, HOME/
+XDG dentro da cópia, config do usuário não herdada), sem escrever
+arquivo na cópia. `--file` é contexto, não escopo rígido: se a
+evidência de arquivos alterados é conhecida e algo fora do escopo
+mudou, o resultado não é aceito (`blocked_policy`). Custo dos eventos
+`--format json` é lido no `parse_cost` (maior valor; negativo/NaN =
+malformado, nunca aceito); custo segue `METERED` no contrato. Binário
+ausente ⇒ `unavailable` honesto, nada é instalado.
+
+Limite honesto: adapter pronto não é autonomia — opencode não
+instalado, modelo local não baixado, isolamento de processo/rede
+ainda não existe nesta máquina (por isso o gate recusa hoje),
+qualidade de edição de modelo local pequeno não provada e
+flags/formato de config a reconferir na versão pinada. Instalar/usar
+continua decisão e autorização separada de Welington; esta mudança é
+só local e não vai para a branch escopo A sem nova autorização.
