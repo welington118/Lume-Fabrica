@@ -182,6 +182,76 @@ def assert_branch_writable(branch: str, *, approved: bool = False) -> None:
             f"Branch protegida '{redact_text(branch)}' exige autorização expressa.")
 
 
+# Destino implícito (ponto cego registrado na simulação da regra 3,
+# 2026-12-22): "git push" sem refspec, "git push origin HEAD" e
+# "git commit" escrevem na branch ATUAL, e "gh pr merge" escreve na
+# base do PR — nenhum dos dois destinos está no texto do comando, logo
+# a defesa textual não os vê. Este guarda recebe o destino conhecido
+# do executor (branch atual / base do PR) e fecha o buraco:
+# destino protegido OU desconhecido bloqueia (fail-closed), destino
+# explícito não protegido no texto dispensa o contexto. Semântica de
+# `approved` idêntica à atual (válvula geral); fechar a válvula p/
+# protegidas é a decisão pendente da regra 3, não deste guarda.
+_GIT_GLOBAL = (r"(?:\s+(?:-C\s+\S+|-c\s+\S+"
+               r"|--(?:git-dir|work-tree)(?:=\S+|\s+\S+)))*")
+
+
+def _require_known_unprotected(branch: str | None, what: str) -> None:
+    if branch is None or not str(branch).strip():
+        raise PolicyError(
+            f"Destino implícito desconhecido ({what}): bloqueado até o "
+            "executor informar a branch de destino.")
+    if normalize_branch(branch) in PROTECTED_BRANCHES:
+        raise PolicyError(
+            f"Destino implícito é branch protegida "
+            f"'{redact_text(branch)}' ({what}): exige autorização expressa.")
+
+
+def assert_implicit_destination_safe(
+        command: str, *, current_branch: str | None = None,
+        pr_base: str | None = None, approved: bool = False) -> None:
+    """Bloqueia escrita cujo destino não está no texto do comando.
+
+    Cobre, por segmento: ``git push`` sem refspec ou com destino
+    ``HEAD``/``@`` (destino = branch atual), ``git commit`` (destino =
+    branch atual; ``--dry-run`` é leitura) e ``gh pr merge`` (destino
+    = base do PR). Push com destino explícito não protegido passa sem
+    contexto; destino explícito protegido continua com
+    ``assert_command_safe``/``assert_branch_writable``.
+    """
+    if approved:
+        return
+    if not isinstance(command, str) or not command.strip():
+        raise PolicyError("Comando inválido: deve ser texto não vazio.")
+    for segment in re.split(r"[|;&\n]+", command):
+        push = re.search(r"\bgit" + _GIT_GLOBAL + r"\s+push\b(.*)$",
+                         segment, flags=re.IGNORECASE)
+        if push:
+            if re.search(r"--(?:all|mirror|tags)\b", push.group(1)):
+                # Empurra todas as branches/tags: inclui protegidas
+                # qualquer que seja a branch atual.
+                raise PolicyError(
+                    "git push --all/--mirror/--tags inclui branches "
+                    "protegidas: exige autorização expressa.")
+            tokens = [t.strip("\"'") for t in push.group(1).split()
+                      if not t.startswith("-")]
+            # 1º token posicional é o remote; refspecs vêm depois.
+            refspecs = tokens[1:] if tokens else []
+            implicit = not refspecs or any(
+                normalize_branch(r.rsplit(":", 1)[-1]) in ("head", "@")
+                for r in refspecs)
+            if implicit:
+                _require_known_unprotected(current_branch, "git push")
+            continue
+        commit = re.search(r"\bgit" + _GIT_GLOBAL + r"\s+commit\b(.*)$",
+                           segment, flags=re.IGNORECASE)
+        if commit and "--dry-run" not in commit.group(1):
+            _require_known_unprotected(current_branch, "git commit")
+            continue
+        if re.search(r"\bgh\s+pr\s+merge\b", segment, flags=re.IGNORECASE):
+            _require_known_unprotected(pr_base, "gh pr merge")
+
+
 def _flag_tokens(segment: str) -> tuple[set[str], set[str]]:
     """(flags curtas combinadas, flags longas) dos tokens de um segmento."""
     short: set[str] = set()
