@@ -20,11 +20,15 @@ Endurecimento 2026-12-21 (auditoria local, sem rede):
   aninhamento que estoure a pilha), itens da lista devem ser objetos;
 - token só ASCII imprimível com teto; `mine` deve ser bool;
   sleep/jitter chamáveis e jitter finito com teto de espera.
+- path interno validado por allowlist (sem "../", query, fragmento
+  ou controle); Location de redirect malformado (ex.: IPv6 inválido)
+  é recusado como HTTPError, nunca ValueError cru.
 """
 import json
 import math
 import os
 import random
+import re
 import ssl
 import time
 import urllib.error
@@ -45,6 +49,10 @@ MAX_TOKEN_CHARS = 512
 MAX_LIST_ITEMS = 1000
 # Teto absoluto de uma espera de retry (backoff + jitter ou Retry-After).
 MAX_SLEEP_SECONDS = 30
+# Path interno da API: só segmentos simples. Sem isto, um path futuro
+# vindo de fora poderia escapar de /api/v1 ("../"), injetar query/
+# fragmento ou controle na URL que carrega o Authorization.
+_PATH_RE = re.compile(r"[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*")
 
 
 class KaggleError(Exception):
@@ -76,7 +84,12 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlsplit(newurl)
+        try:
+            parsed = urllib.parse.urlsplit(newurl)
+        except ValueError:  # ex.: IPv6 inválido no Location
+            raise urllib.error.HTTPError(
+                req.full_url, code, "redirect p/ origem não permitida recusado", headers, fp
+            ) from None
         try:
             port = parsed.port
         except ValueError:  # porta inválida/fora de faixa no Location
@@ -235,6 +248,8 @@ class KaggleClient:
     def _get_json(self, path, params=None):
         if not self._token:
             raise KaggleAuthError("KAGGLE_API_TOKEN ausente (secret pendente de Welington)")
+        if not isinstance(path, str) or not _PATH_RE.fullmatch(path):
+            raise ValueError("path Kaggle fora do formato interno permitido; recusado")
         url = f"{BASE_URL}/{path}"
         if params:
             url += "?" + urllib.parse.urlencode(
