@@ -57,6 +57,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
+from .store import ApprovalUnavailableError
+
 MAX_TIMEOUT_SECONDS = 3600
 OUTPUT_TAIL_CHARS = 4000
 
@@ -1115,7 +1117,18 @@ def run_gated(store, adapter: ExecutorAdapter,
                 adapter.name, ExecutionStatus.WAITING_APPROVAL,
                 f"Aguardando aprovação humana #{approval_id} para "
                 f"'{request.approval_action}'; nada foi executado."), request)
-        store.consume_approval(approval.id)
+        try:
+            store.consume_approval(approval.id)
+        except ApprovalUnavailableError:
+            # Corrida: outro caminho consumiu (ou o prazo venceu) entre o
+            # find e o consume. Fail-closed sem crash: pede aprovação nova.
+            approval_id = store.request_approval(
+                request.task_id, request.approval_action, payload=payload)
+            return _with_instruction_warnings(_blocked(
+                adapter.name, ExecutionStatus.WAITING_APPROVAL,
+                f"Aprovação anterior indisponível; aguardando aprovação "
+                f"humana #{approval_id} para '{request.approval_action}'; "
+                f"nada foi executado."), request)
     try:
         result = adapter.execute(request)
     except Exception as exc:

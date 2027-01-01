@@ -136,6 +136,16 @@ def _json_object(value, field: str, max_chars: int) -> dict:
     return parsed
 
 
+def _strict_id(value, field: str) -> int:
+    # get_task/get_approval sem isto coagiam True/'1'/1.0 p/ id 1 via
+    # afinidade SQLite e vazavam OverflowError p/ id > 2**63-1; os
+    # gates (decide/consume/find/request) ja exigem int estrito.
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= 2**63 - 1:
+        raise ValueError(f"{field} deve ser inteiro positivo")
+    return value
+
+
 def _int_field(value, field: str, low: int, high: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) \
             or not low <= value <= high:
@@ -190,6 +200,16 @@ CREATE TABLE IF NOT EXISTS reports (
   title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL
 );
 """
+
+
+class ApprovalUnavailableError(ValueError):
+    """Aprovacao nao consumivel: ja consumida/decidida ou expirada.
+
+    Subclasse de ValueError p/ compatibilidade; permite ao chamador
+    distinguir indisponibilidade legitima (pedir outra) de linha
+    gravada invalida ou erro de programacao, que seguem ValueError
+    comum e nao devem virar pedido novo em silencio.
+    """
 
 
 class Store:
@@ -450,8 +470,11 @@ class Store:
             max_attempts = _int_field(row["max_attempts"], "task.max_attempts", 1, 20)
             title, kind, error = row["title"], row["kind"], row["error"]
             if not isinstance(title, str) or title != title.strip() \
-                    or not 1 <= len(title) <= 200:
-                raise ValueError("task.title vazio, com espaços nas pontas ou >200")
+                    or not 1 <= len(title) <= 200 \
+                    or any(ord(c) < 32 or ord(c) == 127 for c in title):
+                raise ValueError(
+                    "task.title vazio, com espaços nas pontas, >200 ou "
+                    "com caractere de controle")
             if not isinstance(kind, str) or not _KIND_RE.match(kind):
                 raise ValueError(f"task.kind inválido: {kind!r}")
             if not isinstance(row["project_id"], str) \
@@ -484,6 +507,7 @@ class Store:
                 f"Tarefa gravada inválida ({row['id']!r}): {exc}") from exc
 
     def get_task(self, task_id: int) -> Task:
+        task_id = _strict_id(task_id, "task_id")
         row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None:
             raise KeyError(f"Tarefa não encontrada: {task_id}")
@@ -558,64 +582,154 @@ class Store:
 
     @staticmethod
     def payload_hash(payload: dict | None) -> str:
+        """Hash canonico estrito do payload aprovado.
+
+        Chaves nao-texto colidiam apos json.dumps ({1:'a'} == {'1':'a'},
+        {True:1} == {'true':1}): aprovacao concedida p/ um payload valia
+        p/ outro. Tipos fora do JSON (tuple/set/objeto) e payload gigante
+        tambem sao recusados antes de gravar.
+        """
+        def check(value, depth=0):
+            if depth > 20:
+                raise ValueError("payload aninhado demais (>20)")
+            if value is None or isinstance(value, (bool, int, str)):
+                return
+            if isinstance(value, float):
+                if value != value or value in (float("inf"), float("-inf")):
+                    raise ValueError("payload não serializável em JSON: float não finito")
+                return
+            if isinstance(value, list):
+                for item in value:
+                    check(item, depth + 1)
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if not isinstance(key, str):
+                        raise ValueError(
+                            f"payload com chave nao-texto: {key!r}")
+                    check(item, depth + 1)
+                return
+            raise ValueError(
+                f"payload com tipo nao-JSON: {type(value).__name__}")
         if payload is not None and not isinstance(payload, dict):
             raise ValueError("payload deve ser um objeto (dict)")
+        check(payload or {})
         try:
-            canonical = json.dumps(payload or {}, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            canonical = json.dumps(payload or {}, sort_keys=True,
+                                   ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"payload não serializável em JSON: {exc}") from exc
+            raise ValueError(f"payload nao serializavel em JSON: {exc}") from exc
+        if len(canonical.encode()) > 65_536:
+            raise ValueError("payload canonico maior que 65536 bytes")
         return hashlib.sha256(canonical.encode()).hexdigest()
 
     def request_approval(self, task_id: int, action: str, *,
                          payload: dict | None = None,
                          expires_in_minutes: int | None = None) -> int:
-        """Idempotent: an identical pending request returns the same id."""
-        if not isinstance(action, str) or not action.strip() \
-                or len(action.strip()) > 100 or "\n" in action or "\r" in action:
-            raise ValueError(f"action inválida: {action!r}")
-        action = action.strip()
-        task = self.get_task(task_id)  # KeyError: nada de aprovação órfã
-        if task.status in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.BLOCKED):
-            # Terminal não volta a waiting_approval: reject é terminal até
-            # um humano criar trabalho novo, done/failed já encerraram.
+        """Idempotent: an identical pending request returns the same id.
+
+        Atomico sob BEGIN IMMEDIATE: sem isto, pedidos identicos
+        concorrentes duplicavam a pendente (checagem fora de transacao),
+        pendente ja expirada era reusada sem renovar o prazo, aprovada
+        nao consumida gerava segunda pendente identica (segunda
+        autorizacao p/ a mesma operacao) e pendente antiga de payload
+        diferente da mesma action ficava orfa decidivel. Pendentes da
+        mesma task+action com outro payload sao supersedidas (expired +
+        evento) na mesma transacao; actions diferentes nao sao tocadas.
+        """
+        if isinstance(task_id, bool) or not isinstance(task_id, int):
             raise ValueError(
-                f"Tarefa {task_id} está '{task.status.value}' (terminal); "
-                "aprovação recusada.")
-        digest = self.payload_hash(payload)
-        existing = self.db.execute(
-            """SELECT id FROM approvals WHERE task_id=? AND action=?
-               AND payload_hash=? AND status='pending'""",
-            (task_id, action, digest)).fetchone()
-        if existing:
-            return int(existing["id"])
+                f"task_id deve ser int, nao {type(task_id).__name__}")
+        if not isinstance(action, str) or not action.strip() \
+                or len(action.strip()) > 100 \
+                or any(ord(c) < 32 or ord(c) == 127 for c in action):
+            raise ValueError(f"action invalida: {action!r}")
+        action = action.strip()
+        # Validar prazo ANTES do reuso: com pendente existente, prazo
+        # invalido era aceito em silencio.
         expires_at = None
         if expires_in_minutes is not None:
             if isinstance(expires_in_minutes, bool) \
                     or not isinstance(expires_in_minutes, int) \
                     or not 1 <= expires_in_minutes <= 60 * 24 * 30:
-                raise ValueError("expires_in_minutes deve ser inteiro de 1 a 43200 (30 dias)")
+                raise ValueError(
+                    "expires_in_minutes deve ser inteiro de 1 a 43200 (30 dias)")
             expires_at = (datetime.now(UTC)
                           + timedelta(minutes=expires_in_minutes)).isoformat()
-        # Inherit the retry count of an identical earlier request so the
-        # retry cap cannot be reset just by asking again.
-        prior = self.db.execute(
-            """SELECT COALESCE(MAX(retry_count),0) AS n FROM approvals
-               WHERE task_id=? AND action=? AND payload_hash=?""",
-            (task_id, action, digest)).fetchone()
-        with self.db:
+        digest = self.payload_hash(payload)
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            task = self.get_task(task_id)  # KeyError: nada de aprovacao orfa
+            if task.status in (TaskStatus.DONE, TaskStatus.FAILED,
+                               TaskStatus.BLOCKED):
+                raise ValueError(
+                    f"Tarefa {task_id} esta '{task.status.value}' "
+                    "(terminal); aprovacao recusada.")
+            now = _now()
+            rows = self.db.execute(
+                """SELECT id,status,expires_at,payload_hash FROM approvals
+                   WHERE task_id=? AND action=?
+                     AND status IN ('pending','approved') ORDER BY id""",
+                (task_id, action)).fetchall()
+            for row in rows:
+                same = row["payload_hash"] == digest
+                expired = bool(row["expires_at"]) and row["expires_at"] < now
+                if same and row["status"] == "approved" and not expired:
+                    # Ja autorizada e nao consumida: nao criar segunda
+                    # pendente identica que possa ser aprovada de novo.
+                    if own_tx:
+                        self.db.execute("COMMIT")
+                    return int(row["id"])
+                if same and row["status"] == "pending" and not expired:
+                    if own_tx:
+                        self.db.execute("COMMIT")
+                    return int(row["id"])
+                if row["status"] == "pending" and (expired or not same):
+                    cursor = self.db.execute(
+                        """UPDATE approvals SET status='expired',
+                           decided_at=? WHERE id=? AND status='pending'""",
+                        (now, row["id"]))
+                    if cursor.rowcount == 1:
+                        motivo = ("expirada" if expired and same else
+                                  "supersedida por pedido novo")
+                        self._event(
+                            task_id, "warning",
+                            f"Aprovacao {row['id']} {motivo} sem decisao.")
+            prior = self.db.execute(
+                """SELECT COALESCE(MAX(retry_count),0) AS n FROM approvals
+                   WHERE task_id=? AND action=? AND payload_hash=?""",
+                (task_id, action, digest)).fetchone()
+            retry_count = prior["n"]
+            if not isinstance(retry_count, int) \
+                    or isinstance(retry_count, bool) \
+                    or not 0 <= retry_count <= 10:
+                # Prior adulterado (ex.: 99) era herdado e o pedido novo
+                # nascia ilegivel na leitura (teto 0..10).
+                raise ValueError(
+                    f"retry_count anterior invalido: {retry_count!r}")
             cursor = self.db.execute(
-                """INSERT INTO approvals(task_id,action,payload_hash,retry_count,
-                   created_at,expires_at) VALUES (?,?,?,?,?,?)""",
-                (task_id, action, digest, int(prior["n"]), _now(), expires_at))
+                """INSERT INTO approvals(task_id,action,payload_hash,
+                   retry_count,created_at,expires_at) VALUES (?,?,?,?,?,?)""",
+                (task_id, action, digest, retry_count, now, expires_at))
             approval_id = int(cursor.lastrowid)
             cursor = self.db.execute(
                 """UPDATE tasks SET status='waiting_approval', updated_at=?
-                   WHERE id=? AND status IN ('pending','running','waiting_approval')""",
-                (_now(), task_id))
+                   WHERE id=? AND status IN
+                     ('pending','running','waiting_approval')""",
+                (now, task_id))
             if cursor.rowcount != 1:
-                raise ValueError(f"Tarefa {task_id} mudou de estado; aprovação recusada.")
-            self._event(task_id, "info", f"Aprovação solicitada: {action}")
+                raise ValueError(
+                    f"Tarefa {task_id} mudou de estado; aprovacao recusada.")
+            self._event(task_id, "info", f"Aprovacao solicitada: {action}")
+            if own_tx:
+                self.db.execute("COMMIT")
             return approval_id
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _row_to_approval(row: sqlite3.Row) -> Approval:
@@ -633,7 +747,7 @@ class Store:
             action = row["action"]
             if not isinstance(action, str) or action != action.strip() \
                     or not 1 <= len(action) <= 100 \
-                    or "\n" in action or "\r" in action:
+                    or any(ord(c) < 32 or ord(c) == 127 for c in action):
                 raise ValueError(f"approval.action inválida: {action!r}")
             payload_hash = row["payload_hash"]
             if not isinstance(payload_hash, str) or not (
@@ -682,6 +796,7 @@ class Store:
                 f"Aprovação gravada inválida ({row['id']!r}): {exc}") from exc
 
     def get_approval(self, approval_id: int) -> Approval:
+        approval_id = _strict_id(approval_id, "approval_id")
         row = self.db.execute(
             "SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
         if row is None:
@@ -698,72 +813,117 @@ class Store:
     def decide_approval(self, approval_id: int, decision: str, *,
                         decided_by: str, reason: str = "") -> Approval:
         """decision: 'approve' | 'reject' | 'retry'. Decided once, by a named
-        human; reject/retry require a reason (evidence for the next attempt)."""
-        if decision not in {"approve", "reject", "retry"}:
-            raise ValueError(f"Decisão inválida: {decision}")
-        if not decided_by.strip():
-            raise ValueError("decided_by é obrigatório (quem aprovou?)")
+        human; reject/retry require a reason (evidence for the next attempt).
+
+        Atomico sob BEGIN IMMEDIATE: leitura, expiracao, status da tarefa
+        e os dois UPDATEs acontecem sem outro escritor no meio. Sem isto,
+        prazo vencendo ou tarefa saindo de waiting_approval entre a
+        checagem e a escrita era ignorado (aprovacao expirada gravada,
+        tarefa done ressuscitada p/ pending). Tipos/tetos sao validados
+        ANTES de gravar: decided_by/reason alem do teto de leitura
+        gravavam a decisao e so falhavam no retorno, apos o commit.
+        """
+        if isinstance(approval_id, bool) or not isinstance(approval_id, int):
+            raise ValueError(
+                f"approval_id deve ser int, não {type(approval_id).__name__}")
+        if not isinstance(decision, str) or decision not in {
+                "approve", "reject", "retry"}:
+            raise ValueError(f"Decisão inválida: {decision!r}")
+        if not isinstance(decided_by, str) or not decided_by.strip() \
+                or len(decided_by) > 200 or "\x00" in decided_by:
+            raise ValueError(
+                "decided_by é obrigatório (quem aprovou?), texto até 200")
+        if not isinstance(reason, str) or len(reason) > 10_000 \
+                or "\x00" in reason:
+            raise ValueError("reason deve ser texto até 10000")
         if decision in {"reject", "retry"} and not reason.strip():
             raise ValueError(f"Motivo obrigatório para '{decision}'")
-        approval = self.get_approval(approval_id)
-        if approval.status is not ApprovalStatus.PENDING:
-            raise ValueError(
-                f"Aprovação {approval_id} já decidida: {approval.status.value}")
-        if approval.expires_at and approval.expires_at < _now():
-            with self.db:
-                self.db.execute(
-                    "UPDATE approvals SET status='expired', decided_at=? WHERE id=?",
-                    (_now(), approval_id))
-                self._event(approval.task_id, "warning",
-                            f"Aprovação {approval_id} expirada sem decisão.")
-            raise ValueError(f"Aprovação {approval_id} expirada; solicite outra.")
 
-        task = self.get_task(approval.task_id)
-        if task.status is not TaskStatus.WAITING_APPROVAL:
-            # Decidir aprovação cuja tarefa já saiu da espera (done/blocked/
-            # pending por outro caminho) ressuscitaria/moveria a tarefa.
-            raise ValueError(
-                f"Tarefa {task.id} não está 'waiting_approval' "
-                f"(está '{task.status.value}'); decisão recusada.")
-        if decision == "approve":
-            new_status, task_status = ApprovalStatus.APPROVED, TaskStatus.PENDING
-            retry_count = approval.retry_count
-        elif decision == "reject":
-            new_status, task_status = ApprovalStatus.REJECTED, TaskStatus.BLOCKED
-            retry_count = approval.retry_count
-        else:  # retry
-            retry_count = approval.retry_count + 1
-            if retry_count > self.MAX_APPROVAL_RETRIES:
-                new_status, task_status = ApprovalStatus.REJECTED, TaskStatus.BLOCKED
-                reason = (f"{reason} [teto de {self.MAX_APPROVAL_RETRIES} "
-                          "retries atingido; tarefa bloqueada]")
-            else:
-                new_status = ApprovalStatus.RETRY_REQUESTED
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            approval = self.get_approval(approval_id)
+            if approval.status is not ApprovalStatus.PENDING:
+                raise ValueError(
+                    f"Aprovação {approval_id} já decidida: "
+                    f"{approval.status.value}")
+            if approval.expires_at and approval.expires_at < _now():
+                cursor = self.db.execute(
+                    """UPDATE approvals SET status='expired', decided_at=?
+                       WHERE id=? AND status='pending'""",
+                    (_now(), approval_id))
+                if cursor.rowcount == 1:
+                    self._event(approval.task_id, "warning",
+                                f"Aprovação {approval_id} expirada sem decisão.")
+                if own_tx:
+                    self.db.execute("COMMIT")
+                raise ValueError(
+                    f"Aprovação {approval_id} expirada; solicite outra.")
+            task = self.get_task(approval.task_id)
+            if task.status is not TaskStatus.WAITING_APPROVAL:
+                # Decidir aprovação cuja tarefa já saiu da espera (done/
+                # blocked/pending por outro caminho) ressuscitaria a tarefa.
+                raise ValueError(
+                    f"Tarefa {task.id} não está 'waiting_approval' "
+                    f"(está '{task.status.value}'); decisão recusada.")
+            if decision == "approve":
+                new_status = ApprovalStatus.APPROVED
                 task_status = TaskStatus.PENDING
-        with self.db:
+                retry_count = approval.retry_count
+            elif decision == "reject":
+                new_status = ApprovalStatus.REJECTED
+                task_status = TaskStatus.BLOCKED
+                retry_count = approval.retry_count
+            else:  # retry
+                retry_count = approval.retry_count + 1
+                if retry_count > self.MAX_APPROVAL_RETRIES:
+                    new_status = ApprovalStatus.REJECTED
+                    task_status = TaskStatus.BLOCKED
+                    reason = (f"{reason} [teto de {self.MAX_APPROVAL_RETRIES} "
+                              "retries atingido; tarefa bloqueada]")
+                else:
+                    new_status = ApprovalStatus.RETRY_REQUESTED
+                    task_status = TaskStatus.PENDING
+            if len(reason) > 10_000:
+                raise ValueError("reason com sufixo do teto passa de 10000")
             cursor = self.db.execute(
                 """UPDATE approvals SET status=?, decided_by=?, reason=?,
                    retry_count=?, decided_at=? WHERE id=? AND status='pending'""",
                 (new_status.value, decided_by, reason, retry_count,
                  _now(), approval_id))
             if cursor.rowcount != 1:
-                raise ValueError(f"Aprovação {approval_id} já decidida por outro caminho.")
+                raise ValueError(
+                    f"Aprovação {approval_id} já decidida por outro caminho.")
             if decision == "retry" and task_status is TaskStatus.PENDING:
-                # Fresh attempt budget, but the retry cap above bounds the loop.
-                self.db.execute(
+                # Fresh attempt budget, but the retry cap bounds the loop.
+                cursor = self.db.execute(
                     """UPDATE tasks SET status='pending', attempts=0, error=?,
-                       started_at=NULL, updated_at=? WHERE id=?""",
+                       started_at=NULL, updated_at=?
+                       WHERE id=? AND status='waiting_approval'""",
                     (f"Retry {retry_count}: {reason}", _now(), task.id))
             else:
-                self.db.execute(
-                    "UPDATE tasks SET status=?, error=?, updated_at=? WHERE id=?",
+                cursor = self.db.execute(
+                    """UPDATE tasks SET status=?, error=?, updated_at=?
+                       WHERE id=? AND status='waiting_approval'""",
                     (task_status.value,
-                     reason if decision == "reject" else task.error,
+                     reason if new_status is ApprovalStatus.REJECTED
+                     else task.error,
                      _now(), task.id))
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    f"Tarefa {task.id} mudou de estado; decisão recusada.")
             self._event(task.id, "info",
                         f"Aprovação {approval_id} '{approval.action}': "
                         f"{decision} por {decided_by}. {reason}".strip())
-        return self.get_approval(approval_id)
+            decided = self.get_approval(approval_id)
+            if own_tx:
+                self.db.execute("COMMIT")
+            return decided
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def find_approved(self, task_id: int, action: str,
                       payload: dict | None = None) -> Approval | None:
@@ -771,26 +931,106 @@ class Store:
         # Expiração conferida em Python sobre o valor validado/normalizado,
         # não lexicograficamente no SQL (expires_at adulterado tipo
         # '9999-lixo' passava no >= e nunca expirava).
+        if isinstance(task_id, bool) or not isinstance(task_id, int) \
+                or not 1 <= task_id <= 2**63 - 1:
+            raise ValueError("find_approved.task_id deve ser inteiro positivo")
+        if not isinstance(action, str) or action != action.strip() \
+                or not 1 <= len(action) <= 100 \
+                or "\n" in action or "\r" in action or "\x00" in action:
+            raise ValueError("find_approved.action inválida")
+        digest = self.payload_hash(payload)
         rows = self.db.execute(
             """SELECT id FROM approvals WHERE task_id=? AND action=?
                AND payload_hash=? AND status='approved' ORDER BY id""",
-            (task_id, action, self.payload_hash(payload))).fetchall()
+            (task_id, action, digest)).fetchall()
         now = _now()
         for row in rows:
             approval = self.get_approval(int(row["id"]))
+            # A linha pode mudar entre o SELECT e a leitura (consumo
+            # concorrente): só devolve se continuar aprovada e idêntica
+            # em tarefa/action/payload; senão tenta a próxima.
+            if approval.status is not ApprovalStatus.APPROVED \
+                    or approval.task_id != task_id \
+                    or approval.action != action \
+                    or approval.payload_hash != digest:
+                continue
             if approval.expires_at is None or approval.expires_at >= now:
                 return approval
         return None
 
+    # Tolerancia de relogio p/ coerencia temporal da aprovacao: created/
+    # decided/expires sao gravados pelo mesmo relogio local; 5 min cobre
+    # correcao NTP entre pedido e decisao sem aceitar futuro grosseiro
+    # (ex.: decided_at 9999) como evidencia valida.
+    _APPROVAL_CLOCK_SKEW = timedelta(minutes=5)
+    # request_approval limita expires_in_minutes a 30 dias a partir da
+    # criacao; expires_at alem disso nao nasceu do fluxo legitimo.
+    _APPROVAL_MAX_TTL = timedelta(days=30)
+
     def consume_approval(self, approval_id: int) -> Approval:
-        """Mark an approved approval as used; it can never authorize again."""
-        with self.db:
+        """Mark an approved approval as used; it can never authorize again.
+
+        Gate final, sob BEGIN IMMEDIATE e sobre a linha validada:
+        find_approved sozinho nao basta (prazo pode vencer ou a tarefa
+        pode terminar entre find e consume, e chamador direto pode pular
+        o find). Recusa id nao-inteiro, tarefa terminal/inexistente,
+        aprovacao expirada e linha temporalmente incoerente
+        (decided_at futuro alem da tolerancia, decidido antes de criado,
+        expira antes de decidido ou alem do teto de 30 dias do pedido).
+        Incoerencia temporal e linha invalida (ValueError comum, nao
+        vira pedido novo em silencio); indisponibilidade legitima e
+        ApprovalUnavailableError. Dentro de transacao externa aberta,
+        participa dela sem commit/rollback proprios (mesmo padrao de
+        request/decide), em vez de commitar a transacao do chamador.
+        """
+        if isinstance(approval_id, bool) or not isinstance(approval_id, int) \
+                or not 1 <= approval_id <= 2**63 - 1:
+            raise ValueError(
+                "consume_approval.approval_id deve ser inteiro positivo")
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            approval = self.get_approval(approval_id)
+            if approval.status is not ApprovalStatus.APPROVED:
+                raise ApprovalUnavailableError(
+                    f"Aprovação {approval_id} não está aprovada/disponível")
+            now = datetime.now(UTC)
+            created = datetime.fromisoformat(approval.created_at)
+            decided = datetime.fromisoformat(approval.decided_at)
+            expires = (datetime.fromisoformat(approval.expires_at)
+                       if approval.expires_at is not None else None)
+            skew = self._APPROVAL_CLOCK_SKEW
+            if decided > now + skew or decided < created - skew \
+                    or (expires is not None and (
+                        expires < decided - skew
+                        or expires > created + self._APPROVAL_MAX_TTL + skew)):
+                raise ValueError(
+                    f"Aprovação {approval_id} com timestamps incoerentes "
+                    "(created/decided/expires); consumo recusado.")
+            if expires is not None and expires < now:
+                raise ApprovalUnavailableError(
+                    f"Aprovação {approval_id} expirada; solicite outra.")
+            task = self.get_task(approval.task_id)  # KeyError: orfa
+            if task.status in (TaskStatus.DONE, TaskStatus.FAILED,
+                               TaskStatus.BLOCKED):
+                raise ApprovalUnavailableError(
+                    f"Tarefa {task.id} está '{task.status.value}' "
+                    "(terminal); aprovação não consumível.")
             cursor = self.db.execute(
                 "UPDATE approvals SET status='consumed' WHERE id=? AND status='approved'",
                 (approval_id,))
             if cursor.rowcount != 1:
-                raise ValueError(f"Aprovação {approval_id} não está aprovada/disponível")
-        return self.get_approval(approval_id)
+                raise ApprovalUnavailableError(
+                    f"Aprovação {approval_id} não está aprovada/disponível")
+            consumed = self.get_approval(approval_id)
+            if own_tx:
+                self.db.execute("COMMIT")
+            return consumed
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def add_report(self, project_id: str, title: str, body: str) -> int:
         self.get_project(project_id)  # KeyError: relatório não é órfão
