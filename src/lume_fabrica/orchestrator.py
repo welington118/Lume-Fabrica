@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .models import Project, Task
 from .security import assert_branch_writable, redact_text, scan_path_for_secrets
-from .store import Store
+from .store import Store, TaskOwnershipLostError
 
 CYCLE = (
     ("architecture", "analyze", "Analisar estrutura e código existente"),
@@ -137,12 +137,53 @@ class Orchestrator:
             # Mensagem de exceção pode embutir caminho/comando com segredo;
             # evidência de falha também é artefato compartilhável.
             error = redact_text(f"{type(exc).__name__}: {exc}")
-            status = self.store.fail_task(task.id, error)
+            try:
+                status = self.store.fail_task(
+                    task.id, error, expected_attempts=task.attempts)
+            except TaskOwnershipLostError as lost:
+                # Outro worker reivindicou a tarefa (recover durante a
+                # execucao): nao falhar a tentativa dele nem fingir sucesso.
+                return {"ran": True, "task_id": task.id,
+                        "status": "ownership_lost",
+                        "error": redact_text(str(lost))}
             return {"ran": True, "task_id": task.id, "status": status.value, "error": error}
-        self.store.complete_task(task.id, result)
+        try:
+            self.store.complete_task(task.id, result,
+                                     expected_attempts=task.attempts)
+        except TaskOwnershipLostError as lost:
+            return {"ran": True, "task_id": task.id,
+                    "status": "ownership_lost",
+                    "error": redact_text(str(lost))}
+        except ValueError as exc:
+            # Result recusado na gravacao (ex.: acima do teto) nao pode
+            # propagar e deixar a tarefa 'running' ate o recover de
+            # 60 min nem parar a drenagem das demais (sonda idle F):
+            # registrar como falha da tentativa, com retry limitado.
+            error = redact_text(f"Resultado recusado: {type(exc).__name__}: {exc}")
+            try:
+                status = self.store.fail_task(
+                    task.id, error, expected_attempts=task.attempts)
+            except TaskOwnershipLostError as lost:
+                return {"ran": True, "task_id": task.id,
+                        "status": "ownership_lost",
+                        "error": redact_text(str(lost))}
+            return {"ran": True, "task_id": task.id, "status": status.value,
+                    "error": error}
         return {"ran": True, "task_id": task.id, "status": "done", "result": result}
 
     def run_until_idle(self, *, max_steps: int = 100) -> list[dict]:
+        """Drena ate nao haver tarefa reivindicavel ou max_steps.
+
+        Contrato com varios workers (sonda idle A/B/E/G): um Store por
+        thread/processo (conexao SQLite nao e compartilhavel); worker
+        pode encerrar com [] enquanto outro executa a cabeca de uma
+        cadeia dependente — idle aqui e "nada reivindicavel agora",
+        nao "fila vazia"; fencing protege complete/fail do worker
+        antigo, mas efeito colateral ja executado (ex.: relatorio
+        gravado) pode duplicar se recover roubar tarefa viva lenta.
+        Retorno truncado por max_steps nao se distingue de idle pelo
+        tamanho da lista; conferir status() se isso importar.
+        """
         if isinstance(max_steps, bool) or not isinstance(max_steps, int) \
                 or max_steps < 1:
             # 0/negativo devolvia [] silencioso, parecendo "fila vazia".
@@ -153,8 +194,11 @@ class Orchestrator:
             if not result["ran"]:
                 break
             results.append(result)
-            if result.get("status") == "failed":
-                break
+            # Falha terminal de uma tarefa NAO para a drenagem: antes o
+            # break deixava tarefas boas independentes pending para
+            # sempre com 1 worker (sonda idle C). Dependentes da que
+            # falhou ja viram blocked no fail_task/claim; o limite e
+            # max_steps e a fila sem reivindicaveis.
         return results
 
     def _execute(self, task: Task) -> dict:
@@ -211,8 +255,13 @@ class Orchestrator:
                 + json.dumps(status, ensure_ascii=False, indent=2)
                 + "\n```\n")
             # Título também aparece no status/painel: redigir como o corpo.
+            # Chave por tarefa: crash/recover entre gravar o relatorio e
+            # concluir a tarefa reexecuta o efeito; sem chave gravava um
+            # 2o relatorio (sonda run_until_idle E). Primeira gravacao
+            # vence; corpo e snapshot do 1o efeito.
             report_id = self.store.add_report(
-                project.id, redact_text(f"Ciclo {project.name}"), body)
+                project.id, redact_text(f"Ciclo {project.name}"), body,
+                idempotency_key=f"task:{task.id}:report")
             return {"report_id": report_id}
 
         raise ValueError(f"Tipo de tarefa desconhecido: {task.kind}")

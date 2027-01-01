@@ -20,6 +20,10 @@ def _now() -> str:
 # transitória não virar loop quente consumindo tentativas em milissegundos.
 RETRY_BASE_SECONDS = 30
 RETRY_MAX_SECONDS = 3600
+# Tetos de escrita da fila (sonda 2026-12-30 21:59): backoff/stale sem teto
+# vazavam OverflowError ou adiavam a tarefa por anos (zumbi com data).
+BACKOFF_MAX_SECONDS = 30 * 24 * 3600
+STALE_MAX_MINUTES = 30 * 24 * 60
 
 
 def retry_delay_seconds(attempts: int, *, base: int = RETRY_BASE_SECONDS,
@@ -56,8 +60,9 @@ def _validate_project(project: Project) -> Project:
     if not _PROJECT_ID_RE.match(fields["id"]) or ".." in fields["id"]:
         raise ValueError(f"project.id inválido: {fields['id']!r} "
                          "(minúsculas, dígitos, . _ -, até 64, sem '..')")
-    if not fields["name"] or len(fields["name"]) > 120:
-        raise ValueError("project.name vazio ou maior que 120 caracteres")
+    if not fields["name"] or len(fields["name"]) > 120 or any(
+            ord(c) < 32 or ord(c) == 127 for c in fields["name"]):
+        raise ValueError("project.name vazio, >120 ou com controle")
     if not _REPOSITORY_RE.match(fields["repository"]) or ".." in fields["repository"] \
             or fields["repository"].endswith((".git", ".")):
         raise ValueError(f"project.repository inválido: {fields['repository']!r} "
@@ -153,6 +158,40 @@ def _int_field(value, field: str, low: int, high: int) -> int:
     return value
 
 
+def _strict_json_object(value, field: str) -> None:
+    """Objeto JSON estrito na escrita (payload/result da fila).
+
+    Sem isto, chave nao-texto era coagida por json.dumps ({1:'a'} gravava
+    {"1":"a"}: repetir o create idempotente virava 'dados divergentes' e a
+    evidencia mudava de tipo em silencio), tupla virava lista e set/objeto
+    vazava erro generico. Mesmo criterio de payload_hash, sem o teto de
+    tamanho dele (result pode ter ate 1_000_000 chars).
+    """
+    def check(item, depth=0):
+        if depth > 20:
+            raise ValueError(f"{field} aninhado demais (>20)")
+        if item is None or isinstance(item, (bool, int, str)):
+            return
+        if isinstance(item, float):
+            if item != item or item in (float("inf"), float("-inf")):
+                raise ValueError(f"{field} não serializável em JSON: float não finito")
+            return
+        if isinstance(item, list):
+            for sub in item:
+                check(sub, depth + 1)
+            return
+        if isinstance(item, dict):
+            for key, sub in item.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"{field} com chave nao-texto: {key!r}")
+                check(sub, depth + 1)
+            return
+        raise ValueError(f"{field} com tipo nao-JSON: {type(item).__name__}")
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} deve ser um objeto (dict)")
+    check(value)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, repository TEXT NOT NULL,
@@ -197,7 +236,8 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL,
-  title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL
+  title TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+  idempotency_key TEXT UNIQUE
 );
 """
 
@@ -209,6 +249,16 @@ class ApprovalUnavailableError(ValueError):
     distinguir indisponibilidade legitima (pedir outra) de linha
     gravada invalida ou erro de programacao, que seguem ValueError
     comum e nao devem virar pedido novo em silencio.
+    """
+
+
+class TaskOwnershipLostError(ValueError):
+    """Worker perdeu a tentativa (recover + novo claim) antes de concluir.
+
+    Subclasse de ValueError p/ compatibilidade; permite ao orquestrador
+    distinguir "outro worker e dono agora" de erro de programacao e nao
+    sobrescrever a tentativa nova com resultado/falha da antiga (sonda
+    workers 2026-12-30 d1/d3).
     """
 
 
@@ -246,34 +296,75 @@ class Store:
                           "expires_at":"TEXT"}.items():
             if name not in acols:
                 self.db.execute(f"ALTER TABLE approvals ADD COLUMN {name} {ddl}")
+        # Migração reports (bancos sem chave idempotente do relatório).
+        rcols = {r[1] for r in self.db.execute("PRAGMA table_info(reports)")}
+        if "idempotency_key" not in rcols:
+            self.db.execute(
+                "ALTER TABLE reports ADD COLUMN idempotency_key TEXT")
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS reports_idempotency_key "
+                "ON reports(idempotency_key)")
         self.seed_agents()
 
     def close(self) -> None:
         self.db.close()
 
     def seed_agents(self) -> None:
-        with self.db:
+        # Sem escrita quando ja semeado identico: toda abertura de Store
+        # reescrevia os agentes, logo abrir um Store sob trava de escrita
+        # de outro worker falhava em seed_agents apos o busy_timeout
+        # (sonda workers 2026-12-30 j). Agentes extras sao preservados,
+        # como no INSERT OR REPLACE anterior.
+        desired = [(a.id, a.name, a.responsibility,
+                    json.dumps(a.capabilities)) for a in AGENTS]
+        existing = {r[0]: tuple(r) for r in self.db.execute(
+            "SELECT id,name,responsibility,capabilities FROM agents")}
+        if all(existing.get(row[0]) == row for row in desired):
+            return
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
             self.db.executemany(
-                "INSERT OR REPLACE INTO agents VALUES (?,?,?,?)",
-                [(a.id, a.name, a.responsibility, json.dumps(a.capabilities)) for a in AGENTS],
-            )
+                "INSERT OR REPLACE INTO agents VALUES (?,?,?,?)", desired)
+            if own_tx:
+                self.db.execute("COMMIT")
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def add_project(self, project: Project) -> None:
         project = _validate_project(project)
-        existing = self.db.execute(
-            "SELECT * FROM projects WHERE id=?", (project.id,)).fetchone()
-        if existing is not None:
-            if Project(**dict(existing)) == project:
-                return  # idempotente: mesmo cadastro, nada muda
-            raise ValueError(
-                f"Projeto '{project.id}' já cadastrado com dados diferentes; "
-                "recadastro divergente exige decisão explícita, não sobrescrita silenciosa.")
-        with self.db:
+        # Atomico sob BEGIN IMMEDIATE: checar-depois-inserir fora de
+        # transacao fazia workers concorrentes vazarem IntegrityError cru
+        # (sonda workers 2026-12-30 h1/h2: so 1-2 ok em 8), inclusive no
+        # cadastro identico, que e idempotente por desenho.
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.db.execute(
+                "SELECT * FROM projects WHERE id=?", (project.id,)).fetchone()
+            if existing is not None:
+                if Project(**dict(existing)) == project:
+                    if own_tx:
+                        self.db.execute("COMMIT")
+                    return  # idempotente: mesmo cadastro, nada muda
+                raise ValueError(
+                    f"Projeto '{project.id}' já cadastrado com dados diferentes; "
+                    "recadastro divergente exige decisão explícita, não sobrescrita silenciosa.")
             self.db.execute(
                 "INSERT INTO projects VALUES (?,?,?,?,?,?,?)",
                 (project.id, project.name, project.repository, project.authorized_branch,
                  project.local_path, project.test_command, project.build_command),
             )
+            if own_tx:
+                self.db.execute("COMMIT")
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _row_to_project(row: sqlite3.Row) -> Project:
@@ -309,19 +400,26 @@ class Store:
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
             raise ValueError("task.title vazio ou maior que 200 caracteres")
         title = title.strip()
+        if any(ord(c) < 32 or ord(c) == 127 for c in title):
+            # Titulo com quebra de linha interna gravava e so quebrava na
+            # leitura (_row_to_task), virando cabeca venenosa da fila.
+            raise ValueError("task.title com caractere de controle")
         if not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", kind):
             raise ValueError(f"task.kind inválido: {kind!r}")
         if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) \
                 or not 1 <= max_attempts <= 20:
             raise ValueError("task.max_attempts deve ser inteiro entre 1 e 20")
-        if payload is not None and not isinstance(payload, dict):
-            raise ValueError("task.payload deve ser um objeto (dict)")
+        if payload is not None:
+            _strict_json_object(payload, "task.payload")
         try:
             payload_json = json.dumps(payload or {}, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"task.payload não serializável em JSON: {exc}") from exc
         if len(payload_json) > 65_536:
             raise ValueError("task.payload maior que 64 KiB serializado")
+        if depends_on is not None and not isinstance(depends_on, (list, tuple)):
+            # depends_on=5 vazava TypeError cru; "12" iterava caracteres.
+            raise ValueError("task.depends_on deve ser lista de ids")
         deps: list[int] = []
         for dep in (depends_on or []):
             if isinstance(dep, bool) or not isinstance(dep, int):
@@ -330,39 +428,54 @@ class Store:
                 deps.append(dep)
         if idempotency_key is not None and (
                 not isinstance(idempotency_key, str)
-                or not idempotency_key.strip() or len(idempotency_key) > 200):
-            raise ValueError("task.idempotency_key vazia ou maior que 200 caracteres")
-        # Existência com erro nomeado (FK continua como rede de segurança).
-        self.get_project(project_id)  # KeyError se não cadastrado
-        if self.db.execute("SELECT 1 FROM agents WHERE id=?",
-                           (agent_id,)).fetchone() is None:
-            raise KeyError(f"Agente não cadastrado: {agent_id}")
-        for dep in deps:
-            # Dependência precisa preexistir: aresta só p/ tarefa mais antiga,
-            # logo ciclo de dependências é impossível por construção.
-            if self.db.execute("SELECT 1 FROM tasks WHERE id=?",
-                               (dep,)).fetchone() is None:
-                raise KeyError(f"Dependência não encontrada: {dep}")
-        if idempotency_key:
-            existing = self.db.execute(
-                "SELECT * FROM tasks WHERE idempotency_key=?", (idempotency_key,)
-            ).fetchone()
-            if existing:
-                old = self._row_to_task(existing)
-                old_deps = sorted(r[0] for r in self.db.execute(
-                    "SELECT depends_on FROM task_dependencies WHERE task_id=?",
-                    (old.id,)))
-                if (old.project_id, old.agent_id, old.title, old.kind,
-                        old.max_attempts, old.payload, old_deps) != (
-                        project_id, agent_id, title, kind,
-                        max_attempts, payload or {}, sorted(deps)):
-                    raise ValueError(
-                        f"idempotency_key {idempotency_key!r} já usada pela "
-                        f"tarefa {old.id} com dados diferentes; reutilização "
-                        "divergente não é silenciosa.")
-                return old.id
-        now = _now()
-        with self.db:
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}",
+                                    idempotency_key)):
+            # Sem formato estrito, " k1 ", "k1\n" e "k1" eram chaves
+            # distintas e a repeticao criava tarefa duplicada (sonda
+            # efeitos 2026-12-30). Mesmo alfabeto da chave de relatorio.
+            raise ValueError("task.idempotency_key invalida")
+        # Atomico sob BEGIN IMMEDIATE: existencia, idempotencia e INSERT
+        # sem outro escritor no meio. Sem isto, creates concorrentes com a
+        # mesma idempotency_key passavam todos na checagem e os perdedores
+        # vazavam IntegrityError cru (sonda a1/a2: 1 ok, 7 IntegrityError),
+        # em vez de devolver o mesmo id (dados iguais) ou o ValueError
+        # nomeado de reutilizacao divergente.
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            # Existência com erro nomeado (FK continua como rede de segurança).
+            self.get_project(project_id)  # KeyError se não cadastrado
+            if self.db.execute("SELECT 1 FROM agents WHERE id=?",
+                               (agent_id,)).fetchone() is None:
+                raise KeyError(f"Agente não cadastrado: {agent_id}")
+            for dep in deps:
+                # Dependência precisa preexistir: aresta só p/ tarefa mais antiga,
+                # logo ciclo de dependências é impossível por construção.
+                if self.db.execute("SELECT 1 FROM tasks WHERE id=?",
+                                   (dep,)).fetchone() is None:
+                    raise KeyError(f"Dependência não encontrada: {dep}")
+            if idempotency_key:
+                existing = self.db.execute(
+                    "SELECT * FROM tasks WHERE idempotency_key=?",
+                    (idempotency_key,)).fetchone()
+                if existing:
+                    old = self._row_to_task(existing)
+                    old_deps = sorted(r[0] for r in self.db.execute(
+                        "SELECT depends_on FROM task_dependencies WHERE task_id=?",
+                        (old.id,)))
+                    if (old.project_id, old.agent_id, old.title, old.kind,
+                            old.max_attempts, old.payload, old_deps) != (
+                            project_id, agent_id, title, kind,
+                            max_attempts, payload or {}, sorted(deps)):
+                        raise ValueError(
+                            f"idempotency_key {idempotency_key!r} já usada pela "
+                            f"tarefa {old.id} com dados diferentes; reutilização "
+                            "divergente não é silenciosa.")
+                    if own_tx:
+                        self.db.execute("COMMIT")
+                    return old.id
+            now = _now()
             cursor = self.db.execute(
                 """INSERT INTO tasks
                    (project_id,agent_id,title,kind,max_attempts,payload,idempotency_key,created_at,updated_at)
@@ -376,7 +489,13 @@ class Store:
                 [(task_id, dep) for dep in deps],
             )
             self._event(task_id, "info", f"Tarefa criada: {title}")
-        return task_id
+            if own_tx:
+                self.db.execute("COMMIT")
+            return task_id
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def _event(self, task_id: int | None, level: str, message: str) -> None:
         # Evento é evidência compartilhável (status JSON/painel): segredo
@@ -394,70 +513,212 @@ class Store:
     def log(self, task_id: int | None, message: str, level: str = "info") -> None:
         if level not in {"info", "warning", "error"}:
             raise ValueError(f"level inválido: {level!r}")
-        if not isinstance(message, str) or not message.strip():
-            raise ValueError("message vazia")
+        if not isinstance(message, str) or not message.strip() \
+                or "\x00" in message:
+            raise ValueError("message vazia ou com NUL")
         if task_id is not None:
             self.get_task(task_id)  # KeyError: evento não aponta p/ o nada
-        with self.db:
+        # own_tx: `with self.db` commitava a transacao do chamador no
+        # sucesso e fazia rollback dela na falha (sonda efeitos
+        # 2026-12-30), igual ao add_report antes da correcao.
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
             self._event(task_id, level, message)
+            if own_tx:
+                self.db.execute("COMMIT")
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def _block_terminal_dependents(self) -> list[int]:
+        """Dependente pending de tarefa failed/blocked vira blocked.
+
+        failed/blocked sao terminais (sem caminho de volta na Store), logo
+        o dependente nunca seria reivindicavel: ficava pending p/ sempre,
+        sem estado terminal nem evento (sonda e1/e2, inclusive transitivo
+        A->B->C e create sobre dependencia ja failed). A varredura e
+        recursiva so atraves de pending/waiting_approval: dependente de
+        tarefa done/running nao e tocado. Quem chama ja esta em transacao.
+        """
+        rows = self.db.execute(
+            """WITH RECURSIVE doomed(id) AS (
+                 SELECT d.task_id FROM task_dependencies d
+                 JOIN tasks dep ON dep.id=d.depends_on
+                 JOIN tasks t ON t.id=d.task_id
+                 WHERE dep.status IN ('failed','blocked')
+                   AND t.status IN ('pending','waiting_approval')
+                 UNION
+                 SELECT d.task_id FROM task_dependencies d
+                 JOIN doomed ON doomed.id=d.depends_on
+                 JOIN tasks t ON t.id=d.task_id
+                 WHERE t.status IN ('pending','waiting_approval'))
+               UPDATE tasks SET status='blocked',
+                 error=CASE WHEN error='' THEN
+                   'Dependência em estado terminal (failed/blocked): '
+                   || 'tarefa nunca executável.' ELSE error END,
+                 next_attempt_at=NULL, updated_at=?
+               WHERE status='pending' AND id IN (SELECT id FROM doomed)
+               RETURNING id""",
+            (_now(),),
+        ).fetchall()
+        ids = [int(r[0]) for r in rows]
+        for task_id in ids:
+            self._event(task_id, "warning",
+                        "Tarefa bloqueada: dependência em estado terminal "
+                        "(failed/blocked), nunca executável.")
+        return ids
 
     def recover_interrupted(self, *, stale_after_minutes: int = 60) -> int:
-        """Return stale running tasks to the queue without repeating done work."""
+        """Return stale running tasks to the queue without repeating done work.
+
+        Esgotada (attempts==max_attempts) vira 'failed', nao pending:
+        pending com attempts==max nunca e reivindicavel (claim exige
+        attempts<max) e prendia os dependentes p/ sempre (sonda d1).
+        started_at e parseado, nao comparado como texto: 'lixo'/futuro/
+        sem fuso nao provam interrupcao e ficam running (nao duplicar
+        execucao possivelmente viva; corrigir exige decisao humana),
+        em vez de ''/naive antigo serem "recuperados" lexicograficamente.
+        """
         if isinstance(stale_after_minutes, bool) \
                 or not isinstance(stale_after_minutes, int) \
-                or stale_after_minutes < 0:
+                or not 0 <= stale_after_minutes <= STALE_MAX_MINUTES:
             # Negativo poria o corte no futuro e "recuperaria" tarefa que
-            # acabou de começar, duplicando execução em andamento.
-            raise ValueError("stale_after_minutes deve ser inteiro >= 0")
-        cutoff = (datetime.now(UTC) - timedelta(minutes=stale_after_minutes)).isoformat()
-        with self.db:
-            cursor = self.db.execute(
-                """UPDATE tasks SET status='pending', started_at=NULL, next_attempt_at=NULL, updated_at=?
-                   WHERE status='running' AND (started_at IS NULL OR started_at < ?)""",
-                (_now(), cutoff),
-            )
-            count = cursor.rowcount
-            if count:
-                self._event(None, "warning", f"{count} tarefa(s) interrompida(s) recuperada(s).")
-        return count
+            # acabou de começar, duplicando execução em andamento; gigante
+            # vazava OverflowError (sonda d2).
+            raise ValueError(
+                f"stale_after_minutes deve ser inteiro entre 0 e "
+                f"{STALE_MAX_MINUTES}")
+        cutoff = datetime.now(UTC) - timedelta(minutes=stale_after_minutes)
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self.db.execute(
+                "SELECT * FROM tasks WHERE status='running' ORDER BY id"
+            ).fetchall()
+            recovered = failed = 0
+            for row in rows:
+                try:
+                    max_attempts = _int_field(
+                        row["max_attempts"], "task.max_attempts", 1, 20)
+                    attempts = _int_field(
+                        row["attempts"], "task.attempts", 0, max_attempts)
+                except ValueError:
+                    continue  # linha ilegível: não mutar em silêncio
+                started_raw = row["started_at"]
+                if started_raw is not None:
+                    try:
+                        started = datetime.fromisoformat(
+                            _iso_utc(started_raw, "task.started_at"))
+                    except ValueError:
+                        continue
+                    if started >= cutoff:
+                        continue  # recente ou futuro: pode estar viva
+                if attempts >= max_attempts:
+                    cursor = self.db.execute(
+                        """UPDATE tasks SET status='failed', started_at=NULL,
+                             next_attempt_at=NULL, updated_at=?,
+                             error=CASE WHEN error='' THEN
+                               'Interrompida na última tentativa: marcada '
+                               || 'failed na recuperação.' ELSE error END
+                           WHERE id=? AND status='running'""",
+                        (_now(), row["id"]),
+                    )
+                    failed += cursor.rowcount
+                else:
+                    cursor = self.db.execute(
+                        """UPDATE tasks SET status='pending', started_at=NULL,
+                             next_attempt_at=NULL, updated_at=?
+                           WHERE id=? AND status='running'""",
+                        (_now(), row["id"]),
+                    )
+                recovered += cursor.rowcount
+            if recovered:
+                message = f"{recovered} tarefa(s) interrompida(s) recuperada(s)."
+                if failed:
+                    message += f" {failed} esgotada(s) marcada(s) failed."
+                self._event(None, "warning", message)
+            if failed:
+                self._block_terminal_dependents()
+            if own_tx:
+                self.db.execute("COMMIT")
+            return recovered
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def claim_next_task(self) -> Task | None:
-        """Reivindicação atômica: um único UPDATE...RETURNING sob BEGIN IMMEDIATE.
+        """Reivindicação atômica sob BEGIN IMMEDIATE, pulando linha venenosa.
 
-        Antes era SELECT depois UPDATE em transações separadas: dois workers
-        liam a mesma tarefa 'pending' e ambos a executavam. Agora a seleção,
-        a troca de status e o incremento de attempts são uma operação só, e
-        tarefas em backoff (next_attempt_at futuro) ficam fora da fila.
+        Candidatas em ordem de id sao validadas ANTES de reivindicar
+        (linha propria e dependencias done legiveis): payload invalido na
+        cabeca fazia todo claim levantar ValueError com rollback e as
+        seguintes nunca rodavam (sonda f1); dependencia done com result
+        ilegivel era reivindicavel sobre evidencia quebrada (sonda b1); e
+        next_attempt_at adulterado '0000-lixo' era apagado pelo UPDATE
+        antes da validacao, executando a tarefa (sonda f1). Linha
+        invalida fica pending, intocada e nunca executada (fail-closed);
+        corrigir/quarentenar exige decisao humana. Dependentes de
+        failed/blocked sao bloqueados antes da selecao.
         """
         now = _now()
-        self.db.execute("BEGIN IMMEDIATE")
+        # Participa de transacao externa em vez de quebrar com
+        # OperationalError cru (sonda workers 2026-12-30 g1); quem abriu
+        # a transacao decide commit/rollback, inclusive do claim.
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
         try:
-            row = self.db.execute(
-                """UPDATE tasks
-                   SET status='running', attempts=attempts+1,
-                       started_at=?, updated_at=?, next_attempt_at=NULL
-                   WHERE id = (
-                     SELECT t.id FROM tasks t
-                     WHERE t.status='pending' AND t.attempts < t.max_attempts
-                       AND (t.next_attempt_at IS NULL OR t.next_attempt_at <= ?)
-                       AND NOT EXISTS (
-                         SELECT 1 FROM task_dependencies d
-                         JOIN tasks dep ON dep.id=d.depends_on
-                         WHERE d.task_id=t.id AND dep.status != 'done')
-                     ORDER BY t.id LIMIT 1)
-                     AND status='pending'
-                   RETURNING *""",
-                (now, now, now),
-            ).fetchone()
-            if row is None:
+            self._block_terminal_dependents()
+            candidate_ids = [r[0] for r in self.db.execute(
+                """SELECT t.id FROM tasks t
+                   WHERE t.status='pending' AND t.attempts < t.max_attempts
+                     AND (t.next_attempt_at IS NULL OR t.next_attempt_at <= ?)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM task_dependencies d
+                       JOIN tasks dep ON dep.id=d.depends_on
+                       WHERE d.task_id=t.id AND dep.status != 'done')
+                   ORDER BY t.id""",
+                (now,),
+            )]
+            for task_id in candidate_ids:
+                row = self.db.execute(
+                    "SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                try:
+                    self._row_to_task(row)
+                    for dep in self.db.execute(
+                            """SELECT dep.* FROM task_dependencies d
+                               JOIN tasks dep ON dep.id=d.depends_on
+                               WHERE d.task_id=?""", (task_id,)):
+                        if self._row_to_task(dep).status is not TaskStatus.DONE:
+                            raise ValueError("dependência não está done")
+                except ValueError:
+                    continue  # venenosa/ilegível: pula, não executa
+                claimed = self.db.execute(
+                    """UPDATE tasks
+                       SET status='running', attempts=attempts+1,
+                           started_at=?, updated_at=?, next_attempt_at=NULL
+                       WHERE id=? AND status='pending'
+                       RETURNING *""",
+                    (now, now, task_id),
+                ).fetchone()
+                if claimed is None:
+                    continue
+                self._event(task_id, "info", "Tarefa iniciada.")
+                task = self._row_to_task(claimed)
+                if own_tx:
+                    self.db.execute("COMMIT")
+                return task
+            if own_tx:
                 self.db.execute("COMMIT")
-                return None
-            self._event(row["id"], "info", "Tarefa iniciada.")
-            task = self._row_to_task(row)
-            self.db.execute("COMMIT")
-            return task
+            return None
         except BaseException:
-            self.db.execute("ROLLBACK")
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
             raise
 
     @staticmethod
@@ -513,64 +774,148 @@ class Store:
             raise KeyError(f"Tarefa não encontrada: {task_id}")
         return self._row_to_task(row)
 
-    def complete_task(self, task_id: int, result: dict) -> None:
+    @staticmethod
+    def _expected_attempts(value) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 1 <= value <= 20:
+            raise ValueError("expected_attempts deve ser inteiro entre 1 e 20")
+        return value
+
+    def complete_task(self, task_id: int, result: dict, *,
+                      expected_attempts: int | None = None) -> None:
         """Só running -> done, uma vez. Antes, tarefa pending virava done sem
         nunca ser reivindicada, done tinha a evidência (result) sobrescrita
-        por uma segunda chamada e id inexistente era no-op silencioso."""
-        if not isinstance(result, dict):
-            raise ValueError("result deve ser um objeto (dict)")
+        por uma segunda chamada e id inexistente era no-op silencioso.
+
+        expected_attempts (fencing): a tentativa reivindicada pelo worker.
+        Sem ele, worker antigo apos recover + novo claim concluía a
+        tentativa do outro com o resultado velho (sonda workers d1); com
+        ele, a divergência levanta TaskOwnershipLostError sem mutar nada.
+        Chamador direto sem o token segue sem fencing (compatibilidade);
+        o orquestrador sempre passa o token do claim."""
+        _strict_json_object(result, "result")
         try:
             result_json = json.dumps(result, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"result não serializável em JSON: {exc}") from exc
-        task = self.get_task(task_id)  # KeyError se não existe
-        with self.db:
+        if len(result_json) > 1_000_000:
+            # Sem o teto na escrita, result gigante gravava 'done' ilegivel
+            # (leitura corta em 1_000_000) e o dependente era reivindicavel
+            # sobre evidencia quebrada (sonda b1). Recusar mantem running.
+            raise ValueError("result maior que 1000000 caracteres serializado")
+        expected = self._expected_attempts(expected_attempts)
+        # Leitura e UPDATE na mesma transacao (propria ou do chamador):
+        # antes a leitura era fora e o `with self.db` commitava a
+        # transacao externa do chamador (sonda workers g2).
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            task = self.get_task(task_id)  # KeyError se não existe
+            if expected is not None and (
+                    task.attempts != expected
+                    or task.status is not TaskStatus.RUNNING):
+                raise TaskOwnershipLostError(
+                    f"Tarefa {task_id}: tentativa {expected} não é mais a "
+                    f"dona (status '{task.status.value}', attempts "
+                    f"{task.attempts}); conclusão do worker antigo recusada.")
             cursor = self.db.execute(
                 """UPDATE tasks SET status='done', result=?, error='',
                    next_attempt_at=NULL, updated_at=?
-                   WHERE id=? AND status='running'""",
-                (result_json, _now(), task_id),
+                   WHERE id=? AND status='running' AND attempts=?""",
+                (result_json, _now(), task_id, task.attempts),
             )
             if cursor.rowcount != 1:
                 raise ValueError(
                     f"Tarefa {task_id} não está 'running' "
                     f"(está '{task.status.value}'); conclusão recusada.")
             self._event(task_id, "info", "Tarefa concluída com evidências registradas.")
+            if own_tx:
+                self.db.execute("COMMIT")
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def fail_task(self, task_id: int, error: str, *,
-                  backoff_seconds: int | None = None) -> TaskStatus:
+                  backoff_seconds: int | None = None,
+                  expected_attempts: int | None = None) -> TaskStatus:
         """Falha volta p/ fila só após backoff exponencial (None = automático).
 
         backoff_seconds explícito (ex.: 0) existe p/ testes e decisão manual;
         tarefa esgotada (failed) nunca ganha next_attempt_at.
+        expected_attempts: fencing igual ao de complete_task — sem ele,
+        worker antigo falhava a tentativa nova de outro worker (sonda
+        workers d3) e o destino pending/failed saía de leitura velha.
         """
         if not isinstance(error, str) or not error.strip():
             raise ValueError("error vazio: falha sem evidência não é registrada")
-        task = self.get_task(task_id)
-        if task.status is not TaskStatus.RUNNING:
-            # Sem isto, fail_task ressuscitava tarefa done p/ pending
-            # (mantendo o result) e reabria blocked/failed/waiting_approval.
+        if backoff_seconds is not None and (
+                isinstance(backoff_seconds, bool)
+                or not isinstance(backoff_seconds, int)
+                or not 0 <= backoff_seconds <= BACKOFF_MAX_SECONDS):
+            # Validado antes e sempre (inclusive esgotada, onde era
+            # ignorado): True/1.9/"5" coagiam via int(), -5 virava 0 em
+            # silêncio e gigante/nan/inf vazavam OverflowError (sonda c3/c4).
             raise ValueError(
-                f"Tarefa {task_id} não está 'running' "
-                f"(está '{task.status.value}'); falha recusada.")
-        status = TaskStatus.PENDING if task.attempts < task.max_attempts else TaskStatus.FAILED
-        next_attempt_at = None
-        if status is TaskStatus.PENDING:
-            delay = retry_delay_seconds(task.attempts) if backoff_seconds is None \
-                else max(0, int(backoff_seconds))
-            if delay:
-                next_attempt_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-        with self.db:
+                f"backoff_seconds deve ser inteiro entre 0 e "
+                f"{BACKOFF_MAX_SECONDS}")
+        # Erro de executor e evidência de máquina: truncar com marcador
+        # (como _event) em vez de recusar a transição ou gravar ilegível
+        # acima do teto de leitura de 100_000/NUL (sonda c1/c2).
+        error = error.replace("\x00", "�")
+        if len(error) > 100_000:
+            marker = "… [truncado]"
+            error = error[:100_000 - len(marker)] + marker
+        expected = self._expected_attempts(expected_attempts)
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            task = self.get_task(task_id)
+            if expected is not None and (
+                    task.attempts != expected
+                    or task.status is not TaskStatus.RUNNING):
+                raise TaskOwnershipLostError(
+                    f"Tarefa {task_id}: tentativa {expected} não é mais a "
+                    f"dona (status '{task.status.value}', attempts "
+                    f"{task.attempts}); falha do worker antigo recusada.")
+            if task.status is not TaskStatus.RUNNING:
+                # Sem isto, fail_task ressuscitava tarefa done p/ pending
+                # (mantendo o result) e reabria blocked/failed/waiting_approval.
+                raise ValueError(
+                    f"Tarefa {task_id} não está 'running' "
+                    f"(está '{task.status.value}'); falha recusada.")
+            status = TaskStatus.PENDING if task.attempts < task.max_attempts else TaskStatus.FAILED
+            next_attempt_at = None
+            if status is TaskStatus.PENDING:
+                delay = retry_delay_seconds(task.attempts) if backoff_seconds is None \
+                    else backoff_seconds
+                if delay:
+                    next_attempt_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
             cursor = self.db.execute(
                 """UPDATE tasks SET status=?, error=?, started_at=NULL,
                    next_attempt_at=?, updated_at=?
-                   WHERE id=? AND status='running'""",
-                (status.value, error, next_attempt_at, _now(), task_id),
+                   WHERE id=? AND status='running' AND attempts=?""",
+                (status.value, error, next_attempt_at, _now(), task_id,
+                 task.attempts),
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Tarefa {task_id} mudou de estado; falha recusada.")
             self._event(task_id, "error", error)
-        return status
+            if status is TaskStatus.FAILED:
+                # Dependente pending não espera o próximo claim p/ ganhar
+                # estado terminal (sonda e1).
+                self._block_terminal_dependents()
+            if own_tx:
+                self.db.execute("COMMIT")
+            return status
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------ approvals ---
     # approve  -> task back to 'pending'; approval usable exactly once and
@@ -1032,18 +1377,64 @@ class Store:
                 self.db.execute("ROLLBACK")
             raise
 
-    def add_report(self, project_id: str, title: str, body: str) -> int:
+    _REPORT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$")
+
+    def add_report(self, project_id: str, title: str, body: str,
+                   *, idempotency_key: str | None = None) -> int:
+        """Grava relatório; com idempotency_key, efeito é no-máximo-uma-vez.
+
+        Sem chave (sonda 2026-12-30 22:44): chamada repetida e 8 workers
+        concorrentes gravavam 8 relatórios idênticos, e crash entre o
+        efeito e complete_task fazia o recover gravar o 2º. Com chave:
+        primeira gravação vence e repetições devolvem o mesmo id (corpo
+        é snapshot da 1ª; chave reusada em outro projeto é ValueError).
+        Sem chave segue gravando sempre (relatório manual repetido pode
+        ser intencional). Não promete exactly-once fora do banco: efeito
+        externo continua at-least-once e precisa da própria chave.
+        """
         self.get_project(project_id)  # KeyError: relatório não é órfão
-        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
-            raise ValueError("report.title vazio ou maior que 200 caracteres")
-        if not isinstance(body, str) or len(body) > 1_000_000:
-            raise ValueError("report.body deve ser texto de até 1.000.000 de caracteres")
-        with self.db:
+        if not isinstance(title, str) or not title.strip() \
+                or len(title.strip()) > 200 \
+                or any(ord(c) < 32 or ord(c) == 127 for c in title):
+            raise ValueError("report.title vazio, >200 ou com controle")
+        if not isinstance(body, str) or len(body) > 1_000_000 \
+                or "\x00" in body:
+            raise ValueError("report.body deve ser texto de até 1.000.000 "
+                             "de caracteres, sem NUL")
+        if idempotency_key is not None and (
+                not isinstance(idempotency_key, str)
+                or not self._REPORT_KEY_RE.match(idempotency_key)):
+            raise ValueError("report.idempotency_key inválida")
+        # own_tx: `with self.db` commitava a transação do chamador.
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if idempotency_key is not None:
+                row = self.db.execute(
+                    "SELECT id,project_id FROM reports "
+                    "WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+                if row is not None:
+                    if row[1] != project_id:
+                        raise ValueError(
+                            "report.idempotency_key já usada em outro "
+                            "projeto")
+                    if own_tx:
+                        self.db.execute("COMMIT")
+                    return int(row[0])
             cursor = self.db.execute(
-                "INSERT INTO reports(project_id,title,body,created_at) VALUES (?,?,?,?)",
-                (project_id, redact_text(title), redact_text(body), _now()),
-            )
-            return int(cursor.lastrowid)
+                "INSERT INTO reports(project_id,title,body,created_at,"
+                "idempotency_key) VALUES (?,?,?,?,?)",
+                (project_id, redact_text(title), redact_text(body), _now(),
+                 idempotency_key))
+            report_id = int(cursor.lastrowid)
+            if own_tx:
+                self.db.execute("COMMIT")
+            return report_id
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def status(self) -> dict:
         # status vira JSON da CLI e HTML do painel (compartilhável): linha
