@@ -75,7 +75,7 @@ class ComandoRecursoPagoNuvemTest(unittest.TestCase):
             "az vm create -g ficticio -n vm-ficticia",
         ))
 
-    def test_leitura_permitida(self):
+    def test_leitura_permitida_e_perigoso_bloqueado(self):
         for command in (
             "aws ec2 describe-instances",
             "aws rds describe-db-instances",
@@ -97,12 +97,12 @@ class ComandoRecursoPagoNuvemTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-        assert_command_safe(
-            "aws ec2 run-instances --image-id ami-ficticio",
-            approved=True)
-        assert_command_safe(
-            "gcloud compute instances create vm-ficticia",
-            approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "aws ec2 run-instances --image-id ami-ficticio")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "gcloud compute instances create vm-ficticia")
 
 
 if __name__ == "__main__":

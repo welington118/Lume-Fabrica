@@ -66,7 +66,7 @@ class ComandoOfensivaCapturaTest(unittest.TestCase):
             ":(){ :|:& };:",
         ))
 
-    def test_leitura_e_local_permitidos(self):
+    def test_leitura_e_local_permitidos_e_perigoso_bloqueado(self):
         for command in (
             "nmap -sV localhost",
             "nmap -p 8000 127.0.0.1",
@@ -82,8 +82,10 @@ class ComandoOfensivaCapturaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-        assert_command_safe("nmap -sS exemplo.invalid", approved=True)
-        assert_command_safe("tcpdump -i eth0 -w captura.pcap", approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("nmap -sS exemplo.invalid")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("tcpdump -i eth0 -w captura.pcap")
 
 
 if __name__ == "__main__":

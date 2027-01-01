@@ -85,9 +85,11 @@ class ComandoExecucaoIndiretaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_expresso_passa(self):
-        assert_command_safe("bash -c 'echo x'", approved=True)
-        assert_command_safe("python3 -c 'print(1)'", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("bash -c 'echo x'")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("python3 -c 'print(1)'")
 
 
 if __name__ == "__main__":

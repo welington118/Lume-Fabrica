@@ -1,7 +1,7 @@
 """Achado 2 da auditoria 14:14: instrução x guardas = aviso, não bloqueio.
 
 Mock-only: nenhum binário real, sem rede. O aviso não bloqueia, não
-concede permissão e não muda a semântica de approved (regra 3).
+concede permissão nem libera comando perigoso (sem válvula geral).
 """
 import sys
 import tempfile

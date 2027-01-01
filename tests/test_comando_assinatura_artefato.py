@@ -87,12 +87,12 @@ class ComandoAssinaturaArtefatoTest(unittest.TestCase):
             "sq key generate --own-key",
         ))
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "cosign sign registro.exemplo.invalid/app:latest",
-            approved=True)
-        assert_command_safe("gpg --detach-sign app.apk",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "cosign sign registro.exemplo.invalid/app:latest")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("gpg --detach-sign app.apk")
 
     def test_leitura_permitidos(self):
         self.assert_permitidos((

@@ -105,12 +105,13 @@ class ComandoCarteiraCriptoTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "bitcoin-cli sendtoaddress bc1qexemplo 0.01",
-            approved=True)
-        assert_command_safe(
-            "solana transfer enderecoexemplo 1", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "bitcoin-cli sendtoaddress bc1qexemplo 0.01")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "solana transfer enderecoexemplo 1")
 
 
 if __name__ == "__main__":

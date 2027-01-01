@@ -90,9 +90,11 @@ class ComandoServicoProcessoEnergiaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("taskkill /IM exemplo.exe /F", approved=True)
-        assert_command_safe("Stop-Service Exemplo", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("taskkill /IM exemplo.exe /F")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("Stop-Service Exemplo")
 
 
 if __name__ == "__main__":

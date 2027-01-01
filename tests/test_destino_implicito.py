@@ -72,10 +72,13 @@ class DestinoImplicitoTest(unittest.TestCase):
             guard("git -C /tmp/x commit -m y", current_branch="PLAY")
         guard("git status; git log --oneline")  # leitura não exige destino
 
-    def test_approved_mantem_semantica_atual(self):
-        # Válvula geral atual preservada; fechá-la é a decisão da regra 3.
-        guard("git push", current_branch="main", approved=True)
-        guard("gh pr merge 2", pr_base="main", approved=True)
+    def test_destino_protegido_bloqueado_sem_valvula(self):
+        # Sem válvula geral: destino protegido bloqueia; liberação só
+        # via aprovação por operação no chamador.
+        with self.assertRaises(PolicyError):
+            guard("git push", current_branch="main")
+        with self.assertRaises(PolicyError):
+            guard("gh pr merge 2", pr_base="main")
 
     def test_comando_invalido_nao_ecoa_entrada(self):
         with self.assertRaises(PolicyError):

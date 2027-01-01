@@ -60,7 +60,7 @@ class ComandoPublicacaoRegistroTest(unittest.TestCase):
             "ficticio/app:amd64",
         ))
 
-    def test_leitura_download_permitidos(self):
+    def test_leitura_download_permitidos_e_perigoso_bloqueado(self):
         for command in (
             "podman images",
             "podman pull ficticio/app:latest",
@@ -76,8 +76,8 @@ class ComandoPublicacaoRegistroTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 assert_command_safe(command)
-        assert_command_safe("podman push ficticio/app:latest",
-                            approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("podman push ficticio/app:latest")
 
 
 if __name__ == "__main__":

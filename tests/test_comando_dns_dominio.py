@@ -76,7 +76,7 @@ class ComandoDnsDominioTest(unittest.TestCase):
             "-n www -d 192.0.2.1",
         ))
 
-    def test_leitura_permitida(self):
+    def test_leitura_permitida_e_perigoso_bloqueado(self):
         for command in (
             "aws route53 list-hosted-zones",
             "aws route53 list-resource-record-sets "
@@ -95,10 +95,10 @@ class ComandoDnsDominioTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 assert_command_safe(command)
-        assert_command_safe(
-            "aws route53 change-resource-record-sets "
-            "--hosted-zone-id Z1 --change-batch file://x.json",
-            approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "aws route53 change-resource-record-sets "
+                "--hosted-zone-id Z1 --change-batch file://x.json")
 
 
 if __name__ == "__main__":

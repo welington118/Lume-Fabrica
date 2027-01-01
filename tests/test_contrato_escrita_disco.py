@@ -49,11 +49,6 @@ EXPECTED = Counter({
     ("android_mock_pipeline.py", "write"): 2,
     ("android_mock_pipeline.py", "write_bytes"): 1,
     ("cli.py", "write_text"): 1,
-    ("isolation_probe.py", "chmod"): 1,
-    ("isolation_probe.py", "mkdir"): 3,
-    ("isolation_probe.py", "symlink_to"): 1,
-    ("isolation_probe.py", "unlink"): 1,
-    ("isolation_probe.py", "write_text"): 2,
     ("kaggle_client.py", ".open:?"): 1,
     ("simulated_operation.py", "mkdir"): 2,
     ("simulated_operation.py", "os.fdopen"): 1,
@@ -136,7 +131,7 @@ class ContratoEscritaDiscoTest(unittest.TestCase):
     def test_arquivos_sem_escrita_continuam_sem(self):
         writers = {name for name, _ in _inventory()}
         self.assertEqual(
-            {"android_mock_pipeline.py", "cli.py", "isolation_probe.py",
+            {"android_mock_pipeline.py", "cli.py",
              "kaggle_client.py", "simulated_operation.py", "store.py",
              "workspace_evidence.py"}, writers)
 

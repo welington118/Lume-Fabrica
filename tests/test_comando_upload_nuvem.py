@@ -79,7 +79,7 @@ class ComandoUploadNuvemTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_local_e_help_permitidos(self):
+    def test_local_e_help_permitidos_e_perigoso_bloqueado(self):
         for command in (
             "rclone copy dist/ backup-local/",
             "aws s3 cp build.zip s3://bucket-exemplo/build.zip --help",
@@ -89,9 +89,9 @@ class ComandoUploadNuvemTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 assert_command_safe(command)
-        assert_command_safe(
-            "aws s3 cp build.zip s3://bucket-exemplo/build.zip",
-            approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "aws s3 cp build.zip s3://bucket-exemplo/build.zip")
 
 
 if __name__ == "__main__":

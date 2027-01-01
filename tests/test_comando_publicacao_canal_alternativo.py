@@ -67,10 +67,11 @@ class ComandoPublicacaoCanalAlternativoTest(unittest.TestCase):
             "portal send relatorio-ficticio.pdf",
         ))
 
-    def test_aprovado_passa(self):
-        assert_command_safe("toot post texto-ficticio", approved=True)
-        assert_command_safe("svn commit -m mensagem-ficticia",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("toot post texto-ficticio")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("svn commit -m mensagem-ficticia")
 
     def test_leitura_permitidos(self):
         self.assert_permitidos((

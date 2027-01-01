@@ -64,7 +64,7 @@ class ComandoWorkflowVisibilidadeTest(unittest.TestCase):
             assert_command_safe(FAKE.encode())  # type: ignore[arg-type]
         self.assertNotIn(FAKE, str(ctx.exception))
 
-    def test_leitura_permitida_e_aprovado_libera(self):
+    def test_leitura_permitida_e_perigoso_bloqueado(self):
         for command in (
             "gh workflow list",
             "gh workflow view ci.yml",
@@ -77,7 +77,8 @@ class ComandoWorkflowVisibilidadeTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 assert_command_safe(command)
-        assert_command_safe("gh workflow run ci.yml", approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("gh workflow run ci.yml")
 
 
 if __name__ == "__main__":

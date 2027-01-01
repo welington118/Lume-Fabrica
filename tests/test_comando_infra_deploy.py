@@ -73,7 +73,7 @@ class ComandoInfraDeployTest(unittest.TestCase):
             "nerdctl system prune -a --volumes",
         ))
 
-    def test_leitura_e_preparo_permitidos(self):
+    def test_leitura_e_preparo_permitidos_e_perigoso_bloqueado(self):
         for command in (
             "ansible-playbook --check site.yml",
             "ansible-playbook --syntax-check site.yml",
@@ -99,10 +99,11 @@ class ComandoInfraDeployTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-        assert_command_safe("cdk deploy", approved=True)
-        assert_command_safe(
-            "kubectl scale deployment exemplo --replicas=0",
-            approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("cdk deploy")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "kubectl scale deployment exemplo --replicas=0")
 
 
 if __name__ == "__main__":

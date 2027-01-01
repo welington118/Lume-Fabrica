@@ -78,11 +78,11 @@ class ComandoLogAuditoriaTest(unittest.TestCase):
             "rm /var/audit/audit.log",
         ))
 
-    def test_aprovado_passa(self):
-        assert_command_safe("journalctl --vacuum-time=1s",
-                            approved=True)
-        assert_command_safe("logrotate --force /etc/logrotate.conf",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("journalctl --vacuum-time=1s")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("logrotate --force /etc/logrotate.conf")
 
     def test_leitura_permitidos(self):
         self.assert_permitidos((

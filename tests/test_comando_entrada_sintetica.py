@@ -71,9 +71,11 @@ class ComandoEntradaSinteticaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("xdotool type exemplo", approved=True)
-        assert_command_safe("wtype exemplo", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("xdotool type exemplo")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("wtype exemplo")
 
 
 if __name__ == "__main__":

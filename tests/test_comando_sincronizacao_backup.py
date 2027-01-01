@@ -63,8 +63,9 @@ class ComandoSincronizacaoBackupTest(unittest.TestCase):
             "task sync",
         ))
 
-    def test_aprovado_passa(self):
-        assert_command_safe("restic backup pasta-ficticia", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("restic backup pasta-ficticia")
 
     def test_leitura_permitidos(self):
         self.assert_permitidos((

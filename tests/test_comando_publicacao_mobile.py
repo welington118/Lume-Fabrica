@@ -61,7 +61,7 @@ class ComandoPublicacaoMobileTest(unittest.TestCase):
             "fastlane sigh",
         ))
 
-    def test_leitura_e_local_permitidos(self):
+    def test_leitura_e_local_permitidos_e_perigoso_bloqueado(self):
         for command in (
             "eas whoami",
             "eas build:list",
@@ -75,7 +75,8 @@ class ComandoPublicacaoMobileTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 assert_command_safe(command)
-        assert_command_safe("eas submit --platform android", approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("eas submit --platform android")
 
 
 if __name__ == "__main__":

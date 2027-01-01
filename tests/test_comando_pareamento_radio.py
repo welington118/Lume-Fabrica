@@ -104,12 +104,13 @@ class ComandoPareamentoRadioTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "bluetoothctl pair AA:BB:CC:DD:EE:FF", approved=True)
-        assert_command_safe(
-            "iwctl station wlan0 connect RedeExemplo",
-            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "bluetoothctl pair AA:BB:CC:DD:EE:FF")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "iwctl station wlan0 connect RedeExemplo")
 
 
 if __name__ == "__main__":

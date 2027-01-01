@@ -95,10 +95,12 @@ class ComandoRedeLocalTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("pfctl -d", approved=True)
-        assert_command_safe(
-            "ip route add default via 192.0.2.1", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("pfctl -d")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "ip route add default via 192.0.2.1")
 
 
 if __name__ == "__main__":

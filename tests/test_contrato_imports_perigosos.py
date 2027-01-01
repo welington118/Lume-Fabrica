@@ -27,8 +27,7 @@ NETWORK_ROOTS = {"socket", "urllib", "http", "ftplib", "smtplib",
                  "telnetlib", "ssl", "asyncio"}
 NETWORK_ALLOWED = {"kaggle_client.py": {"urllib", "ssl"}}
 PROCESS_ROOTS = {"subprocess", "multiprocessing", "pty"}
-PROCESS_ALLOWED = {"executors.py": {"subprocess"},
-                   "isolation_probe.py": {"subprocess"}}
+PROCESS_ALLOWED = {"executors.py": {"subprocess"}}
 DYNAMIC_ROOTS = {"importlib", "runpy", "pkgutil", "ctypes", "cffi",
                  "pickle", "marshal", "code", "codeop", "zipimport"}
 DYNAMIC_CALLS = {"__import__", "eval", "exec", "compile"}
@@ -109,7 +108,6 @@ class TestContratoImportsPerigosos(unittest.TestCase):
                 inventory[path.name] = sorted(marked)
         self.assertEqual(
             {"executors.py": ["subprocess"],
-             "isolation_probe.py": ["subprocess"],
              "kaggle_client.py": ["ssl", "urllib"]},
             inventory)
 

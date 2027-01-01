@@ -88,12 +88,13 @@ class ComandoCasaInteligenteIotTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "mosquitto_pub -t casa/fechadura -m destravar",
-            approved=True)
-        assert_command_safe(
-            "hass-cli service call lock.unlock", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "mosquitto_pub -t casa/fechadura -m destravar")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "hass-cli service call lock.unlock")
 
 
 if __name__ == "__main__":

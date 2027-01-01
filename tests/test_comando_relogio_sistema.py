@@ -70,10 +70,11 @@ class ComandoRelogioSistemaTest(unittest.TestCase):
             "datefudge '2026-01-01' make test",
         ))
 
-    def test_aprovado_passa(self):
-        assert_command_safe("date -s '2026-01-01'", approved=True)
-        assert_command_safe("timedatectl set-ntp false",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("date -s '2026-01-01'")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("timedatectl set-ntp false")
 
     def test_leitura_permitidos(self):
         self.assert_permitidos((

@@ -72,9 +72,10 @@ class ComandoRetiradaPacoteTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "npm unpublish pacote-ficticio@1.0.0 --force", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "npm unpublish pacote-ficticio@1.0.0 --force")
 
 
 if __name__ == "__main__":

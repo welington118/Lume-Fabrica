@@ -98,12 +98,13 @@ class AssertCommandSafeTest(unittest.TestCase):
         # "-f" pertence ao grep, não ao rm da mesma linha.
         assert_command_safe("rm arquivo.txt && grep -f padroes.txt log.txt")
 
-    def test_invalid_command_and_approved_override(self):
+    def test_invalid_command_and_dangerous_blocked(self):
         with self.assertRaises(PolicyError):
             assert_command_safe("")
         with self.assertRaises(PolicyError):
             assert_command_safe(None)  # type: ignore[arg-type]
-        assert_command_safe("rm -rf /tmp/x", approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("rm -rf /tmp/x")
 
 
 if __name__ == "__main__":

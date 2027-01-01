@@ -102,10 +102,12 @@ class ComandoConfiancaInstalacaoSistemaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "security add-trusted-cert -d exemplo.crt", approved=True)
-        assert_command_safe("softwareupdate -i -a", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "security add-trusted-cert -d exemplo.crt")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("softwareupdate -i -a")
 
 
 if __name__ == "__main__":

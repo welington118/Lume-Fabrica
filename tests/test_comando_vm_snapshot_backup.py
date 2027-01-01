@@ -86,9 +86,11 @@ class ComandoVmSnapshotBackupTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("virsh destroy exemplo", approved=True)
-        assert_command_safe("restic forget abc123", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("virsh destroy exemplo")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("restic forget abc123")
 
 
 if __name__ == "__main__":

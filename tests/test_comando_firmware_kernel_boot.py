@@ -85,10 +85,11 @@ class ComandoFirmwareKernelBootTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("fwupdmgr update", approved=True)
-        assert_command_safe("flashrom -w bios-exemplo.bin",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("fwupdmgr update")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("flashrom -w bios-exemplo.bin")
 
 
 if __name__ == "__main__":

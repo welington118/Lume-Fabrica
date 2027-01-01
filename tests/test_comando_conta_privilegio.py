@@ -82,9 +82,11 @@ class ComandoContaPrivilegioTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("net user exemplo /add", approved=True)
-        assert_command_safe("dscl . -create /Users/exemplo", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("net user exemplo /add")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("dscl . -create /Users/exemplo")
 
 
 if __name__ == "__main__":

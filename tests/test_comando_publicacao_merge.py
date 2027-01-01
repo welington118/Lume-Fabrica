@@ -79,9 +79,11 @@ class ComandoPublicacaoMergeTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_expresso_passa(self):
-        assert_command_safe("gh release create v1.0.0", approved=True)
-        assert_command_safe("npm publish", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("gh release create v1.0.0")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("npm publish")
 
 
 if __name__ == "__main__":

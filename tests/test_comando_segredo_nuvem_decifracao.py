@@ -88,9 +88,11 @@ class ComandoSegredoNuvemDecifracaoTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("vault kv get secret/exemplo", approved=True)
-        assert_command_safe("sops -d segredo.yaml", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("vault kv get secret/exemplo")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("sops -d segredo.yaml")
 
 
 if __name__ == "__main__":

@@ -98,12 +98,13 @@ class ComandoCofreSenhasTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe(
-            "pass show exemplo/site", approved=True)
-        assert_command_safe(
-            "security find-generic-password -s exemplo -w",
-            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "pass show exemplo/site")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "security find-generic-password -s exemplo -w")
 
 
 if __name__ == "__main__":

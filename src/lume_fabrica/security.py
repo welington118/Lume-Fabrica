@@ -173,11 +173,11 @@ def normalize_branch(branch: str) -> str:
     return name.casefold()
 
 
-def assert_branch_writable(branch: str, *, approved: bool = False) -> None:
+def assert_branch_writable(branch: str) -> None:
     normalized = normalize_branch(branch)
     if not normalized:
         raise PolicyError("Branch vazia não é gravável.")
-    if normalized in PROTECTED_BRANCHES and not approved:
+    if normalized in PROTECTED_BRANCHES:
         raise PolicyError(
             f"Branch protegida '{redact_text(branch)}' exige autorização expressa.")
 
@@ -189,9 +189,10 @@ def assert_branch_writable(branch: str, *, approved: bool = False) -> None:
 # a defesa textual não os vê. Este guarda recebe o destino conhecido
 # do executor (branch atual / base do PR) e fecha o buraco:
 # destino protegido OU desconhecido bloqueia (fail-closed), destino
-# explícito não protegido no texto dispensa o contexto. Semântica de
-# `approved` idêntica à atual (válvula geral); fechar a válvula p/
-# protegidas é a decisão pendente da regra 3, não deste guarda.
+# explícito não protegido no texto dispensa o contexto. Sem válvula
+# geral: não há parâmetro `approved`; liberar operação aprovada é
+# papel do chamador, via aprovação por operação
+# (store.find_approved/consume_approval), nunca deste guarda.
 _GIT_GLOBAL = (r"(?:\s+(?:-C\s+\S+|-c\s+\S+"
                r"|--(?:git-dir|work-tree)(?:=\S+|\s+\S+)))*")
 
@@ -209,7 +210,7 @@ def _require_known_unprotected(branch: str | None, what: str) -> None:
 
 def assert_implicit_destination_safe(
         command: str, *, current_branch: str | None = None,
-        pr_base: str | None = None, approved: bool = False) -> None:
+        pr_base: str | None = None) -> None:
     """Bloqueia escrita cujo destino não está no texto do comando.
 
     Cobre, por segmento: ``git push`` sem refspec ou com destino
@@ -219,8 +220,6 @@ def assert_implicit_destination_safe(
     contexto; destino explícito protegido continua com
     ``assert_command_safe``/``assert_branch_writable``.
     """
-    if approved:
-        return
     if not isinstance(command, str) or not command.strip():
         raise PolicyError("Comando inválido: deve ser texto não vazio.")
     for segment in re.split(r"[|;&\n]+", command):
@@ -2131,9 +2130,7 @@ PUBLICATION_PATTERNS = (
 )
 
 
-def assert_command_safe(command: str, *, approved: bool = False) -> None:
-    if approved:
-        return
+def assert_command_safe(command: str) -> None:
     if not isinstance(command, str) or not command.strip():
         # Sem ecoar a entrada: comando malformado pode embutir segredo.
         raise PolicyError("Comando inválido: deve ser texto não vazio.")
@@ -2160,7 +2157,7 @@ def instruction_command_warnings(instruction: str) -> tuple[str, ...]:
     pode legitimamente *mencionar* push/merge ao pedir código sobre
     isso, então bloquear geraria falso positivo. O aviso só torna o
     risco visível na aprovação/evidência: não bloqueia, não concede
-    permissão e não altera a semântica de ``approved`` (regra 3).
+    permissão nem libera comando perigoso (sem válvula geral).
     Retorna só categorias — nunca ecoa a instrução (pode ter segredo).
     """
     if not isinstance(instruction, str) or not instruction.strip():

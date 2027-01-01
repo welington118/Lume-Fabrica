@@ -81,11 +81,12 @@ class ComandoPublicacaoP2pTransmissaoCopiaRemotaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_passa(self):
-        assert_command_safe("ipfs add arquivo-exemplo.txt", approved=True)
-        assert_command_safe(
-            "rsync -av ./projeto/ usuario@exemplo.com:/srv/projeto/",
-            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("ipfs add arquivo-exemplo.txt")
+        with self.assertRaises(PolicyError):
+            assert_command_safe(
+                "rsync -av ./projeto/ usuario@exemplo.com:/srv/projeto/")
 
 
 if __name__ == "__main__":

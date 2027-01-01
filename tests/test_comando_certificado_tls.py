@@ -77,10 +77,11 @@ class ComandoCertificadoTlsTest(unittest.TestCase):
             "-signkey chave.key -out certificado.crt",
         ))
 
-    def test_aprovado_passa(self):
-        assert_command_safe("certbot certonly -d exemplo.invalid",
-                            approved=True)
-        assert_command_safe("mkcert -install", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("certbot certonly -d exemplo.invalid")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("mkcert -install")
 
     def test_leitura_permitidos(self):
         self.assert_permitidos((

@@ -64,7 +64,7 @@ class ComandoHospedeiroGitTest(unittest.TestCase):
             "hub fork",
         ))
 
-    def test_leitura_e_draft_permitidos(self):
+    def test_leitura_e_draft_permitidos_e_perigoso_bloqueado(self):
         for command in (
             "glab mr list",
             "glab mr view 12",
@@ -79,7 +79,8 @@ class ComandoHospedeiroGitTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 assert_command_safe(command)
-        assert_command_safe("glab mr merge 12", approved=True)
+        with self.assertRaises(PolicyError):
+            assert_command_safe("glab mr merge 12")
 
 
 if __name__ == "__main__":

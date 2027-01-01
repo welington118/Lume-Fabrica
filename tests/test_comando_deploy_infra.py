@@ -97,10 +97,11 @@ class ComandoDeployInfraTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_expresso_passa(self):
-        assert_command_safe("terraform apply", approved=True)
-        assert_command_safe("kubectl delete namespace ficticio",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("terraform apply")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("kubectl delete namespace ficticio")
 
 
 if __name__ == "__main__":

@@ -51,8 +51,9 @@ class PushEquivalentesTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_explicito_libera(self):
-        assert_command_safe("git push origin +main", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("git push origin +main")
 
 
 if __name__ == "__main__":

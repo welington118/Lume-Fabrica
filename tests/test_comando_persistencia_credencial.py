@@ -89,10 +89,11 @@ class ComandoPersistenciaCredencialTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_expresso_passa(self):
-        assert_command_safe("systemctl enable servico-exemplo",
-                            approved=True)
-        assert_command_safe("crontab arquivo.cron", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("systemctl enable servico-exemplo")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("crontab arquivo.cron")
 
 
 if __name__ == "__main__":

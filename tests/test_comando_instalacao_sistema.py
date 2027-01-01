@@ -92,11 +92,11 @@ class ComandoInstalacaoSistemaTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)
 
-    def test_aprovado_libera(self):
-        assert_command_safe("sudo apt-get install -y ferramenta",
-                            approved=True)
-        assert_command_safe("docker run --privileged imagem",
-                            approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("sudo apt-get install -y ferramenta")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("docker run --privileged imagem")
 
 
 if __name__ == "__main__":

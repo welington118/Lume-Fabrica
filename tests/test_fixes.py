@@ -38,8 +38,9 @@ class BranchProtectionTest(unittest.TestCase):
                        "main-foo", "release/1.0", "refs/heads/feature/x"):
             assert_branch_writable(branch)  # não levanta
 
-    def test_approved_and_empty(self):
-        assert_branch_writable("refs/heads/main", approved=True)
+    def test_protected_branch_and_empty_blocked(self):
+        with self.assertRaises(PolicyError):
+            assert_branch_writable("refs/heads/main")
         with self.assertRaises(PolicyError):
             assert_branch_writable("  ")
         self.assertEqual(normalize_branch("refs/remotes/origin/MAIN"), "main")

@@ -94,9 +94,11 @@ class ComandoExposicaoSegredoTest(unittest.TestCase):
             with self.subTest(command=command):
                 assert_command_safe(command)  # não levanta
 
-    def test_aprovado_libera(self):
-        assert_command_safe("gh auth token", approved=True)
-        assert_command_safe("cat .env", approved=True)
+    def test_perigoso_bloqueado_sem_valvula_aprovado(self):
+        with self.assertRaises(PolicyError):
+            assert_command_safe("gh auth token")
+        with self.assertRaises(PolicyError):
+            assert_command_safe("cat .env")
 
 
 if __name__ == "__main__":
