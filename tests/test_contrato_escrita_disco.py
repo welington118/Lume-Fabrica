@@ -5,8 +5,10 @@ em src/lume_fabrica tem de estar neste inventário; escrita nova em
 qualquer arquivo (inclusive os hoje sem escrita) quebra o teste e
 exige revisão do caminho legítimo e de suas guardas:
 
-- workspace_evidence.py: cópia isolada verificada (destino novo/vazio,
-  fora da origem, sem symlink, open "xb", hash conferido);
+- workspace_evidence.py: cópia isolada verificada (destino novo/vazio
+  reconferido após snapshot, fora da origem, escrita só por dir_fd com
+  O_CREAT|O_EXCL|O_NOFOLLOW, hash conferido, rollback do que criou —
+  unlink/rmdir só de entradas criadas pela própria cópia);
 - store.py: mkdir do pai + sqlite3.connect no caminho configurado;
 - simulated_operation.py / android_mock_pipeline.py: só dentro do
   workdir resolvido, plano/spec vinculados à aprovação, _validate_*
@@ -34,8 +36,8 @@ SRC = Path(__file__).parents[1] / "src" / "lume_fabrica"
 
 WRITE_ATTRS = {"write_text", "write_bytes", "unlink", "rmdir", "mkdir",
                "touch", "symlink_to", "hardlink_to", "rename", "chmod",
-               "write", "writelines", "truncate"}
-OS_WRITE_ATTRS = {"open", "fdopen", "chmod", "unlink", "remove",
+               "fchmod", "write", "writelines", "truncate"}
+OS_WRITE_ATTRS = {"open", "fdopen", "chmod", "fchmod", "unlink", "remove",
                   "rmdir", "removedirs", "mkdir", "makedirs", "rename",
                   "replace", "symlink", "link", "truncate", "chown",
                   "utime", "mknod", "mkfifo"}
@@ -59,11 +61,14 @@ EXPECTED = Counter({
     ("simulated_operation.py", "write_bytes"): 1,
     ("store.py", "mkdir"): 1,
     ("store.py", "sqlite3.connect"): 1,
-    ("workspace_evidence.py", "mkdir"): 3,
-    ("workspace_evidence.py", "open:xb"): 1,
-    ("workspace_evidence.py", "os.chmod"): 1,
-    ("workspace_evidence.py", "os.fdopen"): 2,
-    ("workspace_evidence.py", "os.open"): 2,
+    ("workspace_evidence.py", "mkdir"): 1,
+    ("workspace_evidence.py", "os.fchmod"): 3,
+    ("workspace_evidence.py", "os.fdopen"): 3,
+    ("workspace_evidence.py", "os.mkdir"): 1,
+    ("workspace_evidence.py", "os.open"): 8,
+    ("workspace_evidence.py", "os.rmdir"): 1,
+    ("workspace_evidence.py", "os.unlink"): 3,
+    ("workspace_evidence.py", "rmdir"): 1,
     ("workspace_evidence.py", "write"): 1,
 })
 

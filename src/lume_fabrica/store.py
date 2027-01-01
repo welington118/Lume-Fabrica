@@ -1442,6 +1442,14 @@ class Store:
         # status conhecido (chave livre era o vazamento do painel, que só
         # escapava HTML); texto livre sai redigido e com teto. O erro não
         # ecoa o valor culpado, que pode ser o próprio segredo.
+        # Snapshot único (sonda 2026-12-30 23:29): sem transação de leitura,
+        # escrita concorrente no meio misturava estados — relatório de
+        # projeto ausente da lista de projetos no mesmo status. WAL permite
+        # o escritor seguir; o leitor vê um estado só. Listas têm teto com
+        # total explícito: truncar em silêncio (20 eventos/relatórios)
+        # fazia evidência parcial parecer completa, e projetos/agentes sem
+        # teto inchavam o JSON sem limite. Campos de projeto também são
+        # redigidos aqui (local_path/comandos saíam crus no JSON).
         def counts(table: str, allowed: set[str]) -> dict:
             result = {}
             for key, total in self.db.execute(
@@ -1467,18 +1475,43 @@ class Store:
                 cleaned.append(item)
             return cleaned
 
-        return {
-            "projects": [p.__dict__ for p in self.list_projects()],
-            "agents": clean(self.db.execute(
-                "SELECT id,name,responsibility FROM agents ORDER BY name"),
-                ("id", "name", "responsibility")),
-            "tasks_by_status": counts("tasks", {s.value for s in TaskStatus}),
-            "approvals_by_status": counts(
-                "approvals", {s.value for s in ApprovalStatus}),
-            "recent_events": clean(self.db.execute(
-                "SELECT level,message,created_at FROM events ORDER BY id DESC LIMIT 20"),
-                ("level", "message", "created_at")),
-            "reports": clean(self.db.execute(
-                "SELECT id,project_id,title,created_at FROM reports ORDER BY id DESC LIMIT 20"),
-                ("project_id", "title", "created_at")),
-        }
+        def total(table: str) -> int:
+            return self.db.execute(
+                f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN")
+        try:
+            projects = clean(
+                [p.__dict__ for p in
+                 (self._row_to_project(r) for r in self.db.execute(
+                     "SELECT * FROM projects ORDER BY name LIMIT 100"))],
+                ("id", "name", "repository", "authorized_branch",
+                 "local_path", "test_command", "build_command"))
+            return {
+                "projects": projects,
+                "projects_total": total("projects"),
+                "agents": clean(self.db.execute(
+                    "SELECT id,name,responsibility FROM agents "
+                    "ORDER BY name LIMIT 100"),
+                    ("id", "name", "responsibility")),
+                "agents_total": total("agents"),
+                "tasks_by_status": counts(
+                    "tasks", {s.value for s in TaskStatus}),
+                "approvals_by_status": counts(
+                    "approvals", {s.value for s in ApprovalStatus}),
+                "recent_events": clean(self.db.execute(
+                    "SELECT level,message,created_at FROM events "
+                    "ORDER BY id DESC LIMIT 20"),
+                    ("level", "message", "created_at")),
+                "recent_events_total": total("events"),
+                "reports": clean(self.db.execute(
+                    "SELECT id,project_id,title,created_at FROM reports "
+                    "ORDER BY id DESC LIMIT 20"),
+                    ("project_id", "title", "created_at")),
+                "reports_total": total("reports"),
+            }
+        finally:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")

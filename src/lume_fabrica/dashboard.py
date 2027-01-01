@@ -38,9 +38,18 @@ def _items(status: dict, key: str, fields: tuple[str, ...], render) -> str:
             if field not in value:
                 raise ValueError(f"dashboard: item de '{key}' sem '{field}'")
         rendered.append(f"<li>{render(value)}</li>")
-    if len(values) > _MAX_ITEMS:
+    shown = min(len(values), _MAX_ITEMS)
+    # Total do banco (status >= sonda 23:29): sem ele, lista cortada no
+    # SQL (20) parecia completa. Total inválido/menor que a lista falha
+    # fechado em vez de exibir contagem incoerente como evidência.
+    total = status.get(f"{key}_total", len(values))
+    if isinstance(total, bool) or not isinstance(total, int) \
+            or total < len(values):
+        raise ValueError(f"dashboard: '{key}_total' deve ser inteiro >= lista")
+    if total > shown:
         rendered.append(
-            f"<li>… e mais {len(values) - _MAX_ITEMS} registro(s) não exibido(s).</li>")
+            f"<li>… e mais {total - shown} registro(s) não exibido(s) "
+            f"(mostrando {shown} de {total}).</li>")
     return "".join(rendered) or "<li>Nenhum registro.</li>"
 
 
@@ -53,7 +62,10 @@ def _counts(status: dict, key: str) -> str:
         raise ValueError(f"dashboard: '{key}' deve mapear texto p/ inteiro >= 0")
     # Chave também é texto livre: escapar HTML não redige segredo colado
     # como "status" adulterado — era o vazamento restante do painel.
-    redacted = {redact_text(k): v for k, v in values.items()}
+    redacted: dict[str, int] = {}
+    for k, v in values.items():
+        rk = redact_text(k)
+        redacted[rk] = redacted.get(rk, 0) + v
     return html.escape(json.dumps(redacted, ensure_ascii=False, allow_nan=False))
 
 
@@ -67,8 +79,8 @@ def render_dashboard(status: dict) -> str:
 
     def report_id(report: dict) -> str:
         value = report["id"]
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("dashboard: 'reports.id' deve ser inteiro")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("dashboard: 'reports.id' deve ser inteiro >= 1")
         return str(value)
 
     projects = _items(
@@ -84,6 +96,10 @@ def render_dashboard(status: dict) -> str:
         status, "recent_events", ("level", "message"),
         lambda e: (f"[{_text(e['level'], 'recent_events.level')}] "
                    f"{_text(e['message'], 'recent_events.message')}"))
+    report_ids = [r.get("id") for r in status["reports"]
+                  if isinstance(r, dict)]
+    if len(report_ids) != len(set(map(repr, report_ids))):
+        raise ValueError("dashboard: 'reports.id' duplicado")
     reports = _items(
         status, "reports", ("id", "title"),
         lambda r: f"#{report_id(r)} {_text(r['title'], 'reports.title')}")
@@ -104,7 +120,7 @@ h1,h2{{margin:.2rem 0}} code{{color:#9fd0ff}}
 <section><h2>Projetos cadastrados</h2><ul>{projects}</ul></section>
 <section><h2>Agentes</h2><ul>{agents}</ul></section>
 <section><h2>Tarefas</h2><code>{tasks}</code></section>
-<section><h2>Aprovações pendentes</h2><code>{approvals}</code></section>
+<section><h2>Aprovações (por status)</h2><code>{approvals}</code></section>
 <section><h2>Relatórios</h2><ul>{reports}</ul></section>
 <section><h2>Eventos recentes</h2><ul>{events}</ul></section>
 </body></html>

@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         orchestrator = Orchestrator(store)
         if args.command == "init":
-            _print({"initialized": True, "db": str(Path(args.db)), "agents": len(store.status()["agents"])})
+            _print({"initialized": True, "db": str(Path(args.db)), "agents": store.status().get("agents_total", 0)})
         elif args.command == "status":
             _print(store.status())
         elif args.command == "agents":
