@@ -192,6 +192,147 @@ def _strict_json_object(value, field: str) -> None:
     check(value)
 
 
+# Completude como evidência consumida (sonda diagnose-complete
+# 2026-12-31): status/dashboard só contavam tasks_by_status.done, então
+# auditoria/diagnóstico incompleto, antigo (sem "complete") ou adulterado
+# (complete=true com finding de não-inspeção, complete não-bool, motivos
+# divergentes) parecia concluído limpo. A classificação abaixo é
+# fail-closed e nunca ecoa valor gravado (motivo desconhecido pode ser
+# segredo colado): antigo sem complete = incomplete/complete-missing;
+# divergente/inválido = invalid/invalid-result; complete só com tudo
+# coerente (topo, analysis/contadores, scanned, findings).
+_COMPLETENESS_KINDS = ("analyze", "diagnose", "security-audit")
+_ANALYSIS_REASONS = {
+    "root-not-found", "scan-error", "root-symlink", "analysis-truncated",
+    "extensions-truncated", "markers-truncated", "ignored-entries",
+    "symlink-outside-root", "not-analyzed",
+}
+_SCAN_REASONS = {"scan-error", "scan-truncated", "scan-truncated-file",
+                 "symlink-outside-root", "not-scanned"}
+_KNOWN_REASONS = _ANALYSIS_REASONS | _SCAN_REASONS | {
+    "complete-missing", "invalid-result"}
+
+
+def _stored_reasons(value) -> set[str] | None:
+    if not isinstance(value, list) or any(
+            not isinstance(item, str)
+            or item not in (_ANALYSIS_REASONS | _SCAN_REASONS)
+            for item in value) or len(set(value)) != len(value):
+        return None
+    return set(value)
+
+
+def _analysis_state(analysis) -> tuple[bool, set[str]] | None:
+    """(complete, motivos) se analysis é coerente consigo; senão None."""
+    if not isinstance(analysis, dict):
+        return None
+    complete = analysis.get("complete")
+    reasons = _stored_reasons(analysis.get("incomplete_reasons"))
+    if not isinstance(complete, bool) or reasons is None \
+            or complete != (not reasons) \
+            or not reasons <= _ANALYSIS_REASONS:
+        return None
+    # Contadores/flags presentes têm de concordar com os motivos:
+    # complete=true com ignored_entries>0 é adulteração, não limpo.
+    equivalences = (
+        ("truncated", "analysis-truncated"),
+        ("extensions_truncated", "extensions-truncated"),
+        ("android_markers_truncated", "markers-truncated"),
+        ("root_symlink", "root-symlink"),
+    )
+    for field, reason in equivalences:
+        if field in analysis:
+            if not isinstance(analysis[field], bool) \
+                    or analysis[field] != (reason in reasons):
+                return None
+    counters = (
+        ("ignored_entries", "ignored-entries"),
+        ("symlinks_skipped_outside", "symlink-outside-root"),
+    )
+    for field, reason in counters:
+        if field in analysis:
+            value = analysis[field]
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0 or (value > 0) != (reason in reasons):
+                return None
+    if "benign_ignored_entries" in analysis:
+        # Contador informativo (.git da raiz/__pycache__): nao gera
+        # motivo, mas valor invalido e adulteracao.
+        value = analysis["benign_ignored_entries"]
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 0:
+            return None
+    if "exists" in analysis:
+        if not isinstance(analysis["exists"], bool):
+            return None
+        if analysis["exists"] and "root-not-found" in reasons:
+            return None
+        if not analysis["exists"] and not reasons & {
+                "root-not-found", "not-analyzed"}:
+            return None
+    if "scan_errors" in analysis:
+        value = analysis["scan_errors"]
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 0:
+            return None
+        # Raiz ausente conta scan_errors=1 mas o motivo é root-not-found.
+        if value > 0 and analysis.get("exists") is True \
+                and "scan-error" not in reasons:
+            return None
+        if "scan-error" in reasons and value == 0:
+            return None
+    return complete, reasons
+
+
+def _classify_completeness(kind: str, raw) -> tuple[str, list[str]]:
+    """Classe (complete/incomplete/invalid) + motivos contáveis."""
+    invalid = ("invalid", ["invalid-result"])
+    try:
+        result = _json_object(raw, "task.result", 1_000_000)
+    except ValueError:
+        return invalid
+    if "complete" not in result:
+        # Resultado antigo, anterior ao campo: cobertura desconhecida
+        # não é limpa, mas também não é adulteração provada.
+        return "incomplete", ["complete-missing"]
+    complete = result["complete"]
+    reasons = _stored_reasons(result.get("incomplete_reasons"))
+    if not isinstance(complete, bool) or reasons is None \
+            or complete != (not reasons):
+        return invalid
+    if kind == "analyze":
+        if _analysis_state(result) != (complete, reasons):
+            return invalid
+    elif kind == "diagnose":
+        if _analysis_state(result.get("analysis")) != (complete, reasons) \
+                or not isinstance(result.get("findings"), list):
+            return invalid
+    else:  # security-audit
+        scanned = result.get("scanned")
+        findings = result.get("secret_findings")
+        if not isinstance(scanned, bool) \
+                or not isinstance(findings, list) or any(
+                    not isinstance(f, dict)
+                    or not isinstance(f.get("kind"), str)
+                    for f in findings) \
+                or isinstance(result.get("finding_count"), bool) \
+                or result.get("finding_count") != len(findings):
+            return invalid
+        if not scanned:
+            if complete or reasons != {"not-scanned"} or findings:
+                return invalid
+        else:
+            state = _analysis_state(result.get("analysis"))
+            uninspected = {f["kind"] for f in findings} & _SCAN_REASONS
+            if state is None or "not-scanned" in reasons \
+                    or "not-analyzed" in state[1] \
+                    or not state[1] <= reasons \
+                    or not uninspected <= reasons \
+                    or not reasons <= state[1] | uninspected:
+                return invalid
+    return ("complete" if complete else "incomplete"), sorted(reasons)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, repository TEXT NOT NULL,
@@ -1517,7 +1658,31 @@ class Store:
                      "SELECT * FROM projects ORDER BY name LIMIT 100"))],
                 ("id", "name", "repository", "authorized_branch",
                  "local_path", "test_command", "build_command"))
+            # Resumo de completude das tarefas done que produzem
+            # evidência de cobertura: done sozinho não diz limpo.
+            # Result acima do teto de escrita nem é carregado (NULL ->
+            # invalid); leitura em fluxo, um resultado por vez.
+            completeness = {
+                kind: {"done": 0, "complete": 0, "incomplete": 0,
+                       "invalid": 0, "incomplete_reasons": {}}
+                for kind in _COMPLETENESS_KINDS}
+            for kind, raw in self.db.execute(
+                    "SELECT kind, CASE WHEN length(result) > 1000000 "
+                    "THEN NULL ELSE result END FROM tasks "
+                    "WHERE status='done' AND kind IN (?,?,?)",
+                    _COMPLETENESS_KINDS):
+                classe, reasons = _classify_completeness(kind, raw)
+                entry = completeness[kind]
+                entry["done"] += 1
+                entry[classe] += 1
+                for reason in reasons:
+                    entry["incomplete_reasons"][reason] = \
+                        entry["incomplete_reasons"].get(reason, 0) + 1
+            for entry in completeness.values():
+                entry["incomplete_reasons"] = dict(sorted(
+                    entry["incomplete_reasons"].items()))
             return {
+                "task_completeness": completeness,
                 "projects": projects,
                 "projects_total": total("projects"),
                 "agents": self._agents_status(clean),

@@ -69,6 +69,70 @@ def _counts(status: dict, key: str) -> str:
     return html.escape(json.dumps(redacted, ensure_ascii=False, allow_nan=False))
 
 
+# Completude (sonda diagnose-complete 2026-12-31): o painel só mostrava
+# tasks_by_status.done, então auditoria/diagnóstico incompleto, antigo ou
+# adulterado parecia concluído limpo. Resumo ausente (status antigo) é
+# "desconhecida", nunca limpa; resumo presente é validado fail-closed
+# (soma, tipos, kinds/motivos conhecidos) sem ecoar valor culpado.
+_COMPLETENESS_KINDS = ("analyze", "diagnose", "security-audit")
+_KNOWN_REASONS = {
+    "root-not-found", "scan-error", "root-symlink", "analysis-truncated",
+    "extensions-truncated", "markers-truncated", "ignored-entries",
+    "symlink-outside-root", "not-analyzed", "scan-truncated",
+    "scan-truncated-file", "not-scanned", "complete-missing",
+    "invalid-result",
+}
+
+
+def _completeness(status: dict) -> str:
+    if "task_completeness" not in status:
+        return ("<li>Completude desconhecida (status antigo, sem "
+                "resumo): tarefa concluída não conta como limpa.</li>")
+    summary = status["task_completeness"]
+    if not isinstance(summary, dict) \
+            or not set(summary) <= set(_COMPLETENESS_KINDS):
+        raise ValueError("dashboard: 'task_completeness' inválido")
+    lines = []
+    for kind in _COMPLETENESS_KINDS:
+        if kind not in summary:
+            lines.append(
+                f"<li>{kind}: completude desconhecida — não conta "
+                "como limpa.</li>")
+            continue
+        entry = summary[kind]
+        fields = ("done", "complete", "incomplete", "invalid")
+        if not isinstance(entry, dict) or any(
+                isinstance(entry.get(field), bool)
+                or not isinstance(entry.get(field), int)
+                or entry[field] < 0 for field in fields) \
+                or entry["complete"] + entry["incomplete"] \
+                + entry["invalid"] != entry["done"]:
+            raise ValueError(
+                f"dashboard: 'task_completeness.{kind}' inválido")
+        reasons = entry.get("incomplete_reasons")
+        if not isinstance(reasons, dict) or any(
+                reason not in _KNOWN_REASONS
+                or isinstance(count, bool)
+                or not isinstance(count, int)
+                or not 1 <= count <= entry["incomplete"] + entry["invalid"]
+                for reason, count in reasons.items()) \
+                or bool(reasons) != bool(
+                    entry["incomplete"] + entry["invalid"]):
+            raise ValueError(
+                f"dashboard: 'task_completeness.{kind}' inválido")
+        line = (f"{kind}: concluídas {entry['done']} (completas "
+                f"{entry['complete']}, incompletas {entry['incomplete']}, "
+                f"inválidas {entry['invalid']})")
+        if reasons:
+            line += " — motivos: " + html.escape(json.dumps(
+                reasons, ensure_ascii=False, allow_nan=False))
+        if entry["incomplete"] + entry["invalid"]:
+            line += (" — Atenção: incompleta/inválida não conta "
+                     "como limpa.")
+        lines.append(f"<li>{line}</li>")
+    return "".join(lines)
+
+
 def render_dashboard(status: dict) -> str:
     if not isinstance(status, dict):
         raise ValueError("dashboard: status deve ser objeto")
@@ -105,6 +169,7 @@ def render_dashboard(status: dict) -> str:
         lambda r: f"#{report_id(r)} {_text(r['title'], 'reports.title')}")
     tasks = _counts(status, "tasks_by_status")
     approvals = _counts(status, "approvals_by_status")
+    completeness = _completeness(status)
     return f"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -120,6 +185,9 @@ h1,h2{{margin:.2rem 0}} code{{color:#9fd0ff}}
 <section><h2>Projetos cadastrados</h2><ul>{projects}</ul></section>
 <section><h2>Agentes</h2><ul>{agents}</ul></section>
 <section><h2>Tarefas</h2><code>{tasks}</code></section>
+<section><h2>Completude (analyze/diagnose/security-audit)</h2>
+<p>Completa = tudo inspecionado, não significa sem achados; concluída
+incompleta/inválida não é auditoria limpa.</p><ul>{completeness}</ul></section>
 <section><h2>Aprovações (por status)</h2><code>{approvals}</code></section>
 <section><h2>Relatórios</h2><ul>{reports}</ul></section>
 <section><h2>Eventos recentes</h2><ul>{events}</ul></section>

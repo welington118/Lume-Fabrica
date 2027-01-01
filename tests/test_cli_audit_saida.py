@@ -102,9 +102,14 @@ class CliAuditSaidaTest(unittest.TestCase):
         self.assertIs(analysis["extensions_truncated"], True)
         self.assertEqual(analysis["extensions_total"], 25)
         rc, out, _ = self.run_cli("audit", str(ext))
-        self.assertEqual(rc, 0)
-        self.assertIs(json.loads(out)["analysis"]
-                      ["extensions_truncated"], True)
+        # Sonda complete: corte de exibicao e limitacao, nao verde
+        # silencioso (antes rc=0); complete=false com motivo.
+        self.assertEqual(rc, 1)
+        data = json.loads(out)
+        self.assertIs(data["analysis"]["extensions_truncated"], True)
+        self.assertIs(data["complete"], False)
+        self.assertIn("extensions-truncated",
+                      data["incomplete_reasons"])
 
     def test_raiz_nao_diretorio_scan_error_consistente(self):
         solo = self.root / "solo.txt"
@@ -163,7 +168,9 @@ class CliAuditSaidaTest(unittest.TestCase):
         analysis = analyze_project_path(g)
         self.assertEqual(analysis["files"], 1)
         self.assertGreaterEqual(analysis["scan_errors"], 1)
-        self.assertEqual(analysis["ignored_entries"], 2)
+        # build incompleta; .git da raiz e benigno (opcao (a)).
+        self.assertEqual(analysis["ignored_entries"], 1)
+        self.assertEqual(analysis["benign_ignored_entries"], 1)
 
     def test_analyze_forma_consistente_raiz_ausente_e_fifo(self):
         missing = analyze_project_path(self.root / "nada")

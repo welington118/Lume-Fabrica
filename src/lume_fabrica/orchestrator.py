@@ -41,6 +41,16 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
     ignorada, sem descer), "scan_errors" (ilegivel, loop/quebrado,
     nao-regular, raiz ausente) e "extensions_truncated" (teto de 20
     extensoes exibidas era corte silencioso, sem flag como marcadores).
+
+    "complete" (sonda complete 2026-12-31): True so se tudo foi
+    inspecionado e exibido sem corte. False, com codigos estaveis em
+    "incomplete_reasons", em raiz ausente/symlink, erro de leitura,
+    truncamento (arquivos/extensoes/marcadores), entrada ignorada por
+    politica (conteudo nao inspecionado) e symlink p/ fora da raiz.
+    Symlink interno p/ diretorio nao incompleta: o conteudo conta
+    pelo caminho real. Raiz arquivo unico pode ter complete=True
+    aqui (foi contado); quem nao varreu segredo e a auditoria, que
+    combina esta analise com o scan (ver audit_completeness).
     """
     if isinstance(max_files, bool) or not isinstance(max_files, int) \
             or not 1 <= max_files <= 1_000_000:
@@ -55,12 +65,38 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
     markers: list[str] = []
     files = 0
     symlinks_skipped = 0
+    symlinks_skipped_outside = 0
+    root_symlink = root.is_symlink()
     ignored_entries = 0
+    benign_ignored_entries = 0
     scan_errors = 0
     truncated = False
 
     def result(exists: bool) -> dict:
+        reasons: list[str] = []
+        if not exists:
+            reasons.append("root-not-found")
+        elif scan_errors:
+            reasons.append("scan-error")
+        if root_symlink:
+            # Fronteira: o alvo foi inspecionado, mas a identidade do
+            # caminho auditado e um link; nao fingir equivalencia.
+            reasons.append("root-symlink")
+        if truncated:
+            reasons.append("analysis-truncated")
+        if len(extensions) > 20:
+            reasons.append("extensions-truncated")
+        if len(markers) > 100:
+            reasons.append("markers-truncated")
+        if ignored_entries:
+            reasons.append("ignored-entries")
+        if symlinks_skipped_outside:
+            reasons.append("symlink-outside-root")
+        reasons.sort()
         return {
+            "complete": not reasons,
+            "incomplete_reasons": reasons,
+            "root_symlink": root_symlink,
             "exists": exists,
             # Caminho é texto livre gravado como evidência: segmento com
             # segredo colado não pode sair cru no resultado/status.
@@ -79,7 +115,9 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
                               for m in markers),
             "truncated": truncated,
             "symlinks_skipped": symlinks_skipped,
+            "symlinks_skipped_outside": symlinks_skipped_outside,
             "ignored_entries": ignored_entries,
+            "benign_ignored_entries": benign_ignored_entries,
             "scan_errors": scan_errors,
         }
 
@@ -134,7 +172,16 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
         path = dir_path / name
         relative = path.relative_to(root)
         if name in ignored:
-            ignored_entries += 1
+            # Artefatos do proprio checkout/CI nao incompletam
+            # (opcao (a) ignored-entries): .git so na raiz e
+            # __pycache__ em qualquer nivel contam a parte, sem
+            # descer. .git aninhado, build, node_modules e
+            # .gradle seguem ignored-entries (incompleto).
+            if name == "__pycache__" or (
+                    name == ".git" and relative.parent == Path(".")):
+                benign_ignored_entries += 1
+            else:
+                ignored_entries += 1
             continue
         try:
             mode = os.lstat(path).st_mode
@@ -150,6 +197,7 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
                 continue
             if not target.is_relative_to(root_resolved):
                 symlinks_skipped += 1
+                symlinks_skipped_outside += 1
                 continue
             if not path.exists():
                 scan_errors += 1  # quebrado: alvo nunca analisado
@@ -169,6 +217,35 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
         else:
             scan_errors += 1  # fifo/device/socket: nao analisado
     return result(True)
+
+
+# Kinds de finding que significam "parte nao inspecionada" (os demais
+# sao achado sobre conteudo inspecionado: complete pode ser True).
+_INCOMPLETE_FINDING_KINDS = {
+    "scan-error", "scan-truncated", "scan-truncated-file",
+    "symlink-outside-root",
+}
+
+
+def audit_completeness(analysis: dict, findings: list[dict], *,
+                       scanned: bool) -> dict:
+    """complete da auditoria = analise completa E scan completo.
+
+    scanned=True nao e completo (scan pode truncar no limite), e
+    complete=True nao e limpo (segredo achado com tudo inspecionado
+    segue complete, com finding). Motivos sao a uniao ordenada dos
+    da analise com os kinds de nao-inspecao do scan; nao varrido
+    (raiz nao-diretorio/sem checkout) e "not-scanned".
+    """
+    reasons = set(analysis.get("incomplete_reasons") or [])
+    if not scanned:
+        reasons.add("not-scanned")
+    for finding in findings:
+        kind = finding.get("kind") if isinstance(finding, dict) else None
+        if kind in _INCOMPLETE_FINDING_KINDS:
+            reasons.add(kind)
+    ordered = sorted(reasons)
+    return {"complete": not ordered, "incomplete_reasons": ordered}
 
 
 class Orchestrator:
@@ -302,14 +379,28 @@ class Orchestrator:
 
         if task.kind == "analyze":
             if root is None:
-                return {"mode": "metadata-only", "repository": project.repository,
+                # Sem checkout nada foi analisado: complete=false no
+                # topo, como security-audit sem varredura (sonda
+                # diagnose-complete) — metadata-only não é análise limpa.
+                return {"mode": "metadata-only", "complete": False,
+                        "incomplete_reasons": ["not-analyzed"],
+                        "repository": project.repository,
                         "branch": project.authorized_branch,
                         "note": "Sem caminho local; análise de código aguarda checkout autorizado."}
             return analyze_project_path(root)
 
         if task.kind == "diagnose":
-            analysis = analyze_project_path(root) if root else {"exists": False}
-            return {"analysis": analysis,
+            # complete/incomplete_reasons também no topo, espelhando
+            # analysis (como audit/security-audit): consumidor que olha
+            # só o topo/findings via diagnóstico incompleto (ignorado,
+            # truncado, sem checkout) como concluído sem achados.
+            analysis = analyze_project_path(root) if root else {
+                "exists": False, "complete": False,
+                "incomplete_reasons": ["not-analyzed"]}
+            return {"complete": analysis["complete"],
+                    "incomplete_reasons": list(
+                        analysis["incomplete_reasons"]),
+                    "analysis": analysis,
                     "findings": [] if analysis.get("exists") else ["Checkout local não disponível para diagnóstico."]}
 
         if task.kind == "plan":
@@ -322,11 +413,18 @@ class Orchestrator:
             # achados": nada foi varrido. scanned=False deixa a evidência
             # honesta em vez de parecer auditoria limpa.
             if root is None or not root.is_dir():
-                return {"scanned": False, "secret_findings": [], "finding_count": 0,
+                return {"scanned": False, "complete": False,
+                        "incomplete_reasons": ["not-scanned"],
+                        "secret_findings": [], "finding_count": 0,
                         "note": "Checkout local não disponível; varredura de segredos não executada."}
             findings = [{**f, "path": redact_text(str(f.get("path", "")))}
                         for f in scan_path_for_secrets(root)]
-            return {"scanned": True, "secret_findings": findings,
+            analysis = analyze_project_path(root)
+            return {"scanned": True,
+                    **audit_completeness(analysis, findings,
+                                         scanned=True),
+                    "analysis": analysis,
+                    "secret_findings": findings,
                     "finding_count": len(findings)}
 
         if task.kind == "test-plan":

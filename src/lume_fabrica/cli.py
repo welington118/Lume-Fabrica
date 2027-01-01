@@ -8,7 +8,8 @@ from pathlib import Path
 
 from .dashboard import render_dashboard
 from .models import Project
-from .orchestrator import Orchestrator, analyze_project_path
+from .orchestrator import (Orchestrator, analyze_project_path,
+                           audit_completeness)
 from .security import redact_text, scan_path_for_secrets, sha256_file
 from .store import Store
 
@@ -121,13 +122,19 @@ def main(argv: list[str] | None = None) -> int:
             # scan-error, nao [] fingindo consistente com o interno).
             scanned = root.is_dir()
             findings = scan_path_for_secrets(root)
-            _print({"analysis": analyze_project_path(root),
+            analysis = analyze_project_path(root)
+            completeness = audit_completeness(analysis, findings,
+                                              scanned=scanned)
+            _print({"analysis": analysis,
                     "scanned": scanned,
+                    **completeness,
                     "secret_findings": findings,
                     "finding_count": len(findings)})
-            # rc=1 (nao 0): auditoria com achado ou nao varrida nao pode
-            # passar verde no CI; JSON continua impresso p/ evidencia.
-            return 1 if not scanned or findings else 0
+            # rc=0 so com complete=True E zero findings: achado,
+            # nao-varrido ou incompleto (erro/truncamento/limite/
+            # ignorado/raiz symlink) nao passa verde no CI; JSON
+            # continua impresso p/ evidencia, com os motivos.
+            return 0 if completeness["complete"] and not findings else 1
         except (ValueError, OSError) as exc:
             _print_error(str(exc))
             return 2
