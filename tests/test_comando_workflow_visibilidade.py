@@ -50,7 +50,7 @@ class ComandoWorkflowVisibilidadeTest(unittest.TestCase):
     def test_erro_de_bloqueio_nao_vaza_segredo(self):
         for command in (
             f"gh secret set TOKEN --body {FAKE}",
-            f"git push https://user:{FAKE}@github.com/ficticio/app.git main",
+            "git push https://user:" + FAKE + "@github.com/ficticio/app.git main",
             f"gh workflow run ci.yml -f token={FAKE}",
             f"rm -rf /tmp/x # {FAKE}",
         ):

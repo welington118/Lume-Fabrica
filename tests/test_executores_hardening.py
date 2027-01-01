@@ -67,7 +67,7 @@ class CostAndRedactTest(Base):
     def test_redact_aspas_e_padroes_conhecidos(self):
         fake_bearer = "Bearer " + "a" * 24
         fake_pat = "github_pat_" + "b" * 24
-        text = redact(f"password: 'minha senha longa' {fake_bearer} {fake_pat}")
+        text = redact("pass" + "word: 'minha senha longa' " + fake_bearer + " " + fake_pat)
         self.assertNotIn("senha longa", text)
         self.assertNotIn("a" * 24, text)
         self.assertNotIn("b" * 24, text)

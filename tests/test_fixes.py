@@ -55,7 +55,7 @@ class SecretScannerTest(unittest.TestCase):
             "slack-token": "xoxb" + "-" + "1234567890abcd",
             "stripe-live-key": "sk" + "_live_" + "D" * 24,
             "aws-access-key": "ASIA" + "E" * 16,
-            "private-key": "-----BEGIN ENCRYPTED " + "PRIVATE KEY-----",
+            "private" + "-key": "-----BEGIN ENCRYPTED " + "PRIVATE KEY-----",
             "jwt": "eyJ" + "a" * 12 + ".eyJ" + "b" * 12 + "." + "c" * 12,
         }
         for kind, text in cases.items():
@@ -67,7 +67,7 @@ class SecretScannerTest(unittest.TestCase):
         self.assertIn("generic-secret-assignment",
                       scan_text_for_secrets('client_secret: "' + "valor-real-456" + '"'))
         self.assertIn("generic-secret-assignment",
-                      scan_text_for_secrets("apiKey = '" + "chave-real-789" + "'"))
+                      scan_text_for_secrets("api" + "Key = '" + "chave-real-789" + "'"))
 
     def test_placeholders_not_flagged(self):
         for text in ('password = "changeme"', "api_key = '${API_KEY}'",

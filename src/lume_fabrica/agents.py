@@ -15,4 +15,16 @@ AGENTS: tuple[Agent, ...] = (
     Agent("research", "Pesquisa open source", "Avalia ferramentas gratuitas e compatíveis com Android/GitHub.", ("research", "evaluation")),
 )
 
-AGENTS_BY_ID = {agent.id: agent for agent in AGENTS}
+def _build_registry(agents):
+    # Duplicado sobrescrevia em silencio no dict comprehension: o segundo
+    # agente vencia e o primeiro sumia do registro sem erro (sonda
+    # agentes 2026-12-31). Registro canonico invalido deve falhar alto.
+    registry = {}
+    for agent in agents:
+        if agent.id in registry:
+            raise ValueError(f"agent.id duplicado no registro: {agent.id!r}")
+        registry[agent.id] = agent
+    return registry
+
+
+AGENTS_BY_ID = _build_registry(AGENTS)

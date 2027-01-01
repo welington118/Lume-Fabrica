@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import os
 import re
+import stat
 from pathlib import Path
 
 # Comparação sempre normalizada (casefold + remoção de prefixos de ref):
@@ -99,15 +102,30 @@ _PLACEHOLDER_RE = re.compile(
     r"os\.environ.*|process\.env.*|getenv\(.*)$"
 )
 
+# Núcleo de nome de chave sensível, compartilhado por scan e redact p/
+# não divergirem. Sonda 2026-12-31: chave prefixada (GITHUB_TOKEN,
+# DB_PASSWORD, OPENAI_API_KEY, _authToken) escapava dos dois porque o
+# \b antes do núcleo não casa após "_" e secret_key/encryption_key/
+# signing_key/account_key não estavam na lista. O prefixo é qualquer
+# identificador terminando no núcleo; "public_key"/"token_type"/
+# "password_policy" não casam (sem núcleo no fim ou sem [:=] após ele).
+_SECRET_KEY_CORE = (
+    r"aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|"
+    r"api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|"
+    r"session[_-]?token|shared[_-]?access[_-]?signature|secret[_-]?key|"
+    r"encryption[_-]?key|signing[_-]?key|master[_-]?key|auth[_-]?key|"
+    r"account[_-]?key|passphrase|credentials?|secret|password|passwd|pwd|"
+    r"token|private[_-]?key")
+_SECRET_KEY = r"[A-Za-z0-9_-]*?(?:" + _SECRET_KEY_CORE + r")"
+
 _GENERIC_ASSIGNMENT = re.compile(
-    r"""(?ix)
-    ["']?\b(?:aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|
-        api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|
-        session[_-]?token|passphrase|credentials?|secret|password|passwd|pwd|
-        token|private[_-]?key)["']?
-    \s*[:=]\s*
-    (?:"([^"\s]{8,})"|'([^'\s]{8,})'|([A-Za-z0-9_\-./+=]{12,}))
-    """
+    # Valor entre aspas pode ter espaços e aspas escapadas (passphrase,
+    # JSON); sem aspas, especiais (!@#) fazem parte do valor e wrappers
+    # [(` de YAML/Markdown não escondem; bloco YAML |/> idem.
+    r"(?i)(?<![A-Za-z0-9_-])[\"']?" + _SECRET_KEY + r"[\"']?\s*[:=]\s*"
+    r"(?:[|>][+-]?[ \t]*\r?\n[ \t]+(\S{8,})"
+    r"|\"((?:\\.|[^\"\\\n]){8,})\"|'((?:\\.|[^'\\\n]){8,})'"
+    r"|[\[(`]?([^\s,;}\]\)\"'`&|]{12,}))"
 )
 
 SECRET_PATTERNS = (
@@ -119,7 +137,20 @@ SECRET_PATTERNS = (
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("stripe-live-key", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{16,}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("bearer-token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-.]{20,}")),
+    # Bearer em base64 (+/=) ou com ~ escapava pelo charset estreito.
+    ("bearer-token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-.+/=~]{20,}")),
+    # Credencial em URL/connection string: redact já cobria, scan não
+    # (divergência). Usuário pode ser vazio (redis://:password@host) e a
+    # senha pode conter "@" (vale o último @ antes de /, ? ou #).
+    ("url-credential", re.compile(
+        r"(?i)\b[a-z][a-z0-9+.-]*://[^/@\s:]*:"
+        r"(?!(?:password|changeme|example|exemplo|placeholder)@)"
+        r"[^/\s?#]{4,}@")),
+    ("xml-secret", re.compile(
+        r"(?is)<(password|passwd|api[_-]?key|secret|token|credentials?)>"
+        r"\s*[^<\s][^<]{3,}?</\1>")),
+    ("netrc-password", re.compile(
+        r"(?i)\bmachine\s+\S+(?:\s+login\s+\S+)?\s+password\s+\S+")),
     ("basic-auth", re.compile(
         r"(?i)\bAuthorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{8,}")),
     ("authorization-token", re.compile(
@@ -131,14 +162,24 @@ SECRET_PATTERNS = (
         r"\b(?:session|sessionid|auth|token|sid|jwt)[\w-]*=[^;\s]+")),
     ("ai-api-key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
     ("private-key", re.compile(
-        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")),
+        r"(?i)-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|ENCRYPTED\s+|PGP\s+)?"
+        r"PRIVATE\s+KEY(?:\s+BLOCK)?-----")),
 )
 
 # Arquivos sensíveis pelo nome, mesmo binários (keystore não tem texto legível,
 # então varredura só de conteúdo nunca o detectaria).
 SENSITIVE_FILENAMES = {"google-services.json", "credentials.json", "keystore.properties",
-                       "signing.properties", "local.properties"}
-SENSITIVE_SUFFIXES = (".jks", ".keystore", ".p12", ".pfx", ".pem", ".key")
+                       "signing.properties", "local.properties",
+                       # Sonda 2026-12-31: estes escapavam pelo nome mesmo
+                       # binários (id_rsa sem extensão, .npmrc com
+                       # _authToken, secrets.yaml, kubeconfig...).
+                       ".envrc", ".npmrc", ".pypirc", ".netrc",
+                       ".git-credentials", "kubeconfig", "auth.json",
+                       "credentials", "secrets.yaml", "secrets.yml",
+                       "secrets.json", "secrets.toml"}
+SENSITIVE_SUFFIXES = (".jks", ".keystore", ".p12", ".pfx", ".pem", ".key",
+                      ".p8", ".ppk", ".kdbx", ".tfvars", ".tfstate",
+                      ".ovpn", ".env")
 MAX_SCAN_BYTES = 1_048_576  # teto por arquivo: nunca ler arquivo inteiro p/ memória
 
 
@@ -255,14 +296,14 @@ def _flag_tokens(segment: str) -> tuple[set[str], set[str]]:
     """(flags curtas combinadas, flags longas) dos tokens de um segmento."""
     short: set[str] = set()
     long: set[str] = set()
-    for token in segment.split():
-        token = token.strip("\"';")
-        if token == "--":
+    for parte in segment.split():
+        parte = parte.strip("\"';")
+        if parte == "--":
             break
-        if token.startswith("--"):
-            long.add(token[2:].split("=", 1)[0].casefold())
-        elif re.fullmatch(r"-[A-Za-z]+", token):
-            short.update(token[1:])
+        if parte.startswith("--"):
+            long.add(parte[2:].split("=", 1)[0].casefold())
+        elif re.fullmatch(r"-[A-Za-z]+", parte):
+            short.update(parte[1:])
     return short, long
 
 
@@ -292,12 +333,12 @@ def _destructive_flag_use(command: str) -> bool:
             # destino: mesmo efeito proibido, grafia abrangente.
             if long & {"mirror", "delete", "all", "tags"} or "d" in short:
                 return True
-            for token in match.group(2).split():
-                token = token.strip("\"'")
-                if token.startswith("+"):
+            for parte in match.group(2).split():
+                parte = parte.strip("\"'")
+                if parte.startswith("+"):
                     return True
-                dst = token.rsplit(":", 1)[-1] if ":" in token else token
-                if ":" in token and not token.split(":", 1)[0].strip("+"):
+                dst = parte.rsplit(":", 1)[-1] if ":" in parte else parte
+                if ":" in parte and not parte.split(":", 1)[0].strip("+"):
                     return True  # ":branch" apaga a branch remota
                 if normalize_branch(dst) in PROTECTED_BRANCHES:
                     return True
@@ -2182,8 +2223,103 @@ def instruction_command_warnings(instruction: str) -> tuple[str, ...]:
     return tuple(warnings)
 
 
-def scan_text_for_secrets(text: str) -> list[str]:
+# Ofuscações simples que escondiam a atribuição dos dois lados:
+# zero-width dentro da chave, escape \uXXXX de JSON, percent-encoding
+# (api_key%3D...) e continuação de linha com barra. Normalizar p/
+# detectar/redigir; o texto comum só perde caracteres invisíveis e a
+# junção de continuação (semântica de shell), sem reescrever o resto.
+_ZERO_WIDTH_RE = re.compile("[\\u200b\\u200c\\u200d\\ufeff]")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u00([0-9a-fA-F]{2})")
+_PERCENT_ESCAPE_RE = re.compile(r"%([0-9a-fA-F]{2})")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)[?&#](?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|"
+    r"password|passwd|token|key|sig|signature|auth)=[^&#\s]{8,}")
+_CURL_USER_RE = re.compile(
+    r"(?i)(\bcurl\b[^\n]*?(?:\s-u|\s--user)[\s=]+)[^\s:]+:[^\s]+")
+# Alfabeto padrao (+/) e url (-_): com '-'/'_' cedo no blob, os
+# segmentos entre eles ficavam <24 chars e nenhum candidato era visto.
+# Candidato misto (+/ com -_) nao e nenhum dos alfabetos: descartado
+# na decodificacao. Limites estritos: blob, candidatos examinados
+# (orcamento compartilhado entre niveis) e profundidade de codificacao.
+_BASE64_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
+_MAX_BLOB_CHARS = 8192
+_MAX_BLOB_CANDIDATES = 1000
+_MAX_BLOB_DEPTH = 2  # dupla codificacao sim; tripla fica fora
+_MAX_BLOB_FINDINGS = 50
+
+
+def _normalize_obfuscation(text: str) -> str:
+    text = _ZERO_WIDTH_RE.sub("", text)
+    text = text.replace("\\\r\n", "").replace("\\\n", "")
+
+    def _decode(match: re.Match, base: int) -> str:
+        char = chr(int(match.group(1), base))
+        # Só ASCII de identificador/separador: não reescrever texto comum.
+        return char if char.isascii() and (char.isalnum() or char in "_-=:@") \
+            else match.group(0)
+
+    text = _UNICODE_ESCAPE_RE.sub(lambda m: _decode(m, 16), text)
+    return _PERCENT_ESCAPE_RE.sub(lambda m: _decode(m, 16), text)
+
+
+def _blob_hides_secret(blob: str, depth: int, budget: list[int]) -> bool:
+    """True se o decodificado contem segredo, direto ou em 2o nivel.
+
+    budget e o teto de candidatos examinados compartilhado entre os
+    niveis: dupla codificacao nao multiplica o trabalho permitido."""
+    if ("+" in blob or "/" in blob) and ("-" in blob or "_" in blob):
+        return False  # alfabeto misto nao decodifica em nenhum dos dois
+    try:
+        decoded = base64.b64decode(
+            blob + "=" * (-len(blob) % 4),
+            altchars=b"-_" if ("-" in blob or "_" in blob) else None,
+            validate=True)
+    except (ValueError, base64.binascii.Error):
+        return False
+    plain = decoded.decode("utf-8", errors="ignore")
+    if not plain:
+        return False
+    if _scan_plain(_normalize_obfuscation(plain)):
+        return True
+    if depth >= _MAX_BLOB_DEPTH:
+        return False
+    for match in _BASE64_CANDIDATE_RE.finditer(plain):
+        if budget[0] <= 0:
+            break
+        budget[0] -= 1
+        inner = match.group(0)
+        if len(inner) > _MAX_BLOB_CHARS or len(inner) % 4 == 1:
+            continue
+        if _blob_hides_secret(inner, depth + 1, budget):
+            return True
+    return False
+
+
+def _base64_secret_blobs(text: str) -> list[str]:
+    """Blobs base64/base64url cujo decodificado contém segredo.
+
+    Inclui dupla codificacao (padrao e/ou url nos dois niveis), com
+    tetos de tamanho, candidatos examinados e achados."""
+    blobs = []
+    budget = [_MAX_BLOB_CANDIDATES]
+    for match in _BASE64_CANDIDATE_RE.finditer(text):
+        if len(blobs) >= _MAX_BLOB_FINDINGS or budget[0] <= 0:
+            break
+        budget[0] -= 1
+        blob = match.group(0)
+        if len(blob) > _MAX_BLOB_CHARS or len(blob) % 4 == 1:
+            continue
+        if _blob_hides_secret(blob, 1, budget):
+            blobs.append(blob)
+    return blobs
+
+
+def _scan_plain(text: str) -> list[str]:
     findings = [name for name, pattern in SECRET_PATTERNS if pattern.search(text)]
+    if _QUERY_SECRET_RE.search(text):
+        findings.append("url-query-secret")
+    if _CURL_USER_RE.search(text):
+        findings.append("curl-user-password")
     for match in _GENERIC_ASSIGNMENT.finditer(text):
         value = next(g for g in match.groups() if g is not None)
         if not _PLACEHOLDER_RE.match(value.strip()):
@@ -2192,36 +2328,50 @@ def scan_text_for_secrets(text: str) -> list[str]:
     return findings
 
 
+def scan_text_for_secrets(text: str) -> list[str]:
+    if not isinstance(text, str):
+        raise TypeError("scan_text_for_secrets espera str")
+    findings = _scan_plain(_normalize_obfuscation(text))
+    if _base64_secret_blobs(text):
+        findings.append("base64-encoded-secret")
+    return findings
+
+
 # Redação p/ superfícies compartilháveis (painel HTML, relatório, evidência):
 # o que entra como texto livre (evento, URL de repositório, saída de comando)
 # pode conter segredo colado por engano e não pode sair cru. Cobre os
 # padrões conhecidos, atribuição genérica (valor entre aspas pode ter
 # espaços: sem tratar aspas, só a 1ª palavra era redigida e o resto vazava),
-# credencial em URL (https://usuario:senha@host) e parâmetro de query.
+# credencial em URL (https://usuario:password@host) e parâmetro de query.
 _REDACT_ASSIGNMENT = re.compile(
     # (?<![?&]): parâmetro de query já foi redigido acima; sem isto,
     # "token=[REDACTED]&ok=1" casava de novo e o \S+ comia "&ok=1".
-    r"(?i)(?<![?&])([\"']?\b(?:aws[_-]?secret[_-]?access[_-]?key|"
-    r"secret[_-]?access[_-]?key|api[_-]?key|apikey|access[_-]?token|"
-    r"auth[_-]?token|client[_-]?secret|session[_-]?token|passphrase|"
-    r"credentials?|secret|password|passwd|pwd|token|private[_-]?key)[\"']?)"
-    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)"
+    # Mesma chave do scan (_SECRET_KEY) e valor com aspas escapadas ou
+    # bloco YAML: sem isto o resto após \" vazava.
+    r"(?i)(?<![?&A-Za-z0-9_-])([\"']?" + _SECRET_KEY + r"[\"']?)"
+    r"(\s*[:=]\s*)(?:[|>][+-]?[ \t]*\r?\n[ \t]+\S+"
+    r"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|\S+)"
 )
 _REDACT_URL_CREDENTIAL = re.compile(
-    r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@"
+    # Usuário vazio (redis://:password@) e "@" dentro da senha: vale o
+    # último @ antes de /, ? ou # (autoridade da URL).
+    r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s:]*:[^/\s?#]+@"
 )
 _REDACT_QUERY_SECRET = re.compile(
-    r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|"
-    r"password|passwd|token)=)[^&#\s]+"
+    r"(?i)([?&#](?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|"
+    r"password|passwd|token|key|sig|signature|auth)=)[^&#\s]+"
 )
 
 
 _REDACT_PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----"
-    r"(?:.*?-----END (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----"
+    r"(?i)-----BEGIN\s+(?:[A-Z]+\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?-----"
+    r"(?:.*?-----END\s+(?:[A-Z]+\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?-----"
     r"|(?:\s*[A-Za-z0-9+/=]{8,})+)",
     re.DOTALL,
 )
+
+
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 def redact_text(text: str) -> str:
@@ -2231,13 +2381,20 @@ def redact_text(text: str) -> str:
     # Bloco de chave privada inteiro (cabecalho + corpo base64), nao so
     # o cabecalho: o corpo e o segredo. Bloco sem END redige as linhas
     # base64 seguintes, sem comer o texto comum depois dele.
+    text = _normalize_obfuscation(text)
     text = _REDACT_PRIVATE_KEY_BLOCK.sub("[REDACTED]", text)
     text = _REDACT_URL_CREDENTIAL.sub(r"\1[REDACTED]@", text)
     text = _REDACT_QUERY_SECRET.sub(r"\1[REDACTED]", text)
+    text = _CURL_USER_RE.sub(r"\1[REDACTED]", text)
     text = _REDACT_ASSIGNMENT.sub(r"\1\2[REDACTED]", text)
     for _name, pattern in SECRET_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
-    return text
+    for blob in _base64_secret_blobs(text):
+        text = text.replace(blob, "[REDACTED]")
+    # Nome de arquivo UTF-8 invalido chega como surrogate (surrogateescape)
+    # e saia cru no stdout da CLI: JSON invalido em UTF-8, byte cru no
+    # log. Superficie de exibicao troca surrogate por U+FFFD.
+    return _SURROGATE_RE.sub("\ufffd", text)
 
 
 def _is_sensitive_name(path: Path) -> bool:
@@ -2246,7 +2403,28 @@ def _is_sensitive_name(path: Path) -> bool:
         return True
     if name == ".env" or (name.startswith(".env.") and not name.endswith(".example")):
         return True
-    return name.startswith("service-account") and name.endswith(".json")
+    if name.startswith("service-account") and name.endswith(".json"):
+        return True
+    if name.startswith("secrets."):
+        return True
+    # Chave SSH sem extensão (id_rsa); a pública (.pub) não é segredo.
+    return bool(re.fullmatch(r"id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?", name)) \
+        and not name.endswith(".pub")
+
+
+def _decode_for_scan(raw: bytes) -> list[str]:
+    """UTF-8 e, havendo NULs, UTF-16/32 (arquivo Windows escapava:
+    decode utf-8 com ignore intercala NUL e nenhum padrão casa)."""
+    texts = [raw.decode("utf-8", errors="ignore")]
+    if b"\x00" in raw[:4096]:
+        for encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+            texts.append(raw.decode(encoding, errors="ignore"))
+    return texts
+
+
+# Teto de achados hardlink por varredura: alem dele, nota explicita de
+# omissao (scan-truncated) em vez de inundar o relatorio.
+_MAX_HARDLINK_FINDINGS = 50
 
 
 def scan_path_for_secrets(root: Path, *, max_files: int = 2000) -> list[dict]:
@@ -2267,35 +2445,30 @@ def scan_path_for_secrets(root: Path, *, max_files: int = 2000) -> list[dict]:
                  "detail": "raiz inexistente ou não é diretório; nada varrido"}]
     try:
         root_resolved = root.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return [{"path": redact_text(str(root)), "kind": "scan-error"}]
     count = 0
     truncated = False
-    for path in sorted(root.rglob("*")):
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        # Ignora por segmento RELATIVO (antes: caminho absoluto — se a raiz
-        # estivesse sob uma pasta "build", tudo era ignorado em silêncio).
-        if any(part in ignored for part in relative.parts):
-            continue
-        if path.is_symlink():
-            # Não seguir symlink p/ fora da raiz auditada.
-            try:
-                if not path.resolve().is_relative_to(root_resolved):
-                    findings.append({"path": redact_text(str(relative)), "kind": "symlink-outside-root"})
-                    continue
-            except OSError:
-                continue
-        if not path.is_file():
-            continue
-        count += 1
-        if count > max_files:
-            truncated = True
-            break
+    hardlink_inodes: set[tuple[int, int]] = set()
+    hardlink_findings = 0
+    hardlink_omitted = False
+
+    def add(relative: Path, kind: str, detail: str | None = None) -> None:
+        finding = {"path": redact_text(str(relative)), "kind": kind}
+        if detail is not None:
+            finding["detail"] = detail
+        findings.append(finding)
+
+    def process_file(path: Path, relative: Path, in_ignored: bool,
+                     file_stat: os.stat_result) -> None:
+        nonlocal count, truncated, hardlink_findings, hardlink_omitted
+        if not in_ignored:
+            count += 1
+            if count > max_files:
+                truncated = True
+                return
         if _is_sensitive_name(path):
-            findings.append({"path": redact_text(str(relative)), "kind": "sensitive-file"})
+            add(relative, "sensitive-file")
         try:
             with path.open("rb") as handle:
                 # +1 byte distingue "exatamente no teto" de truncado sem
@@ -2303,23 +2476,169 @@ def scan_path_for_secrets(root: Path, *, max_files: int = 2000) -> list[dict]:
                 # silencioso (segredo alem do teto passava como audit OK).
                 raw = handle.read(MAX_SCAN_BYTES + 1)
         except OSError:
-            findings.append({"path": redact_text(str(relative)), "kind": "scan-error"})
-            continue
+            add(relative, "scan-error")
+            return
         if len(raw) > MAX_SCAN_BYTES:
-            findings.append({"path": redact_text(str(relative)),
-                             "kind": "scan-truncated-file",
-                             "detail": f"arquivo excede {MAX_SCAN_BYTES} bytes; "
-                                       "restante nao varrido"})
+            add(relative, "scan-truncated-file",
+                f"arquivo excede {MAX_SCAN_BYTES} bytes; "
+                "restante nao varrido")
             raw = raw[:MAX_SCAN_BYTES]
         # errors="ignore": segredo embutido em arquivo binário/grande ainda é
         # detectado no trecho lido, em vez de o arquivo ser pulado inteiro.
-        text = raw.decode("utf-8", errors="ignore")
-        for kind in scan_text_for_secrets(text):
-            findings.append({"path": redact_text(str(relative)), "kind": kind})
+        # UTF-16/32 também (ver _decode_for_scan), sem duplicar achado.
+        kinds: list[str] = []
+        for text in _decode_for_scan(raw):
+            for kind in scan_text_for_secrets(text):
+                if kind not in kinds:
+                    kinds.append(kind)
+        for kind in kinds:
+            add(relative, kind)
+        # Hardlink (st_nlink > 1) com nome inocente: o nome original e
+        # desconhecido e pode ser sensivel (ex.: copia de chave binaria
+        # fora da raiz). Politica anti-falso-positivo: so reporta se o
+        # conteudo varrido e binario (NUL) ou contem segredo; texto
+        # limpo, pasta ignorada (.git/objects, build/) e nome ja
+        # sensivel nao geram achado. Um achado por inode (varios links
+        # p/ o mesmo arquivo nao inundam), com teto e nota de omissao.
+        # Nunca ecoa conteudo, so o caminho relativo redigido.
+        if in_ignored or _is_sensitive_name(path) \
+                or file_stat.st_nlink <= 1 \
+                or (b"\x00" not in raw and not kinds):
+            return
+        inode = (file_stat.st_dev, file_stat.st_ino)
+        if inode in hardlink_inodes:
+            return
+        hardlink_inodes.add(inode)
+        if hardlink_findings >= _MAX_HARDLINK_FINDINGS:
+            hardlink_omitted = True
+            return
+        hardlink_findings += 1
+        add(relative, "hardlink",
+            "arquivo com multiplos hardlinks; nome original "
+            "desconhecido, conteudo pode ser sensivel")
+
+    def process_entry(path: Path, relative: Path) -> bool:
+        """Processa uma entrada; True se e diretorio real p/ descer."""
+        # Ignora por segmento RELATIVO (antes: caminho absoluto — se a raiz
+        # estivesse sob uma pasta "build", tudo era ignorado em silêncio).
+        # Sonda 2026-12-31: nome sensível dentro de pasta ignorada
+        # (build/.env) e .git/config (credencial na URL do remote) eram
+        # "limpo" silencioso; conteúdo comum ignorado segue ignorado.
+        in_ignored = any(part in ignored for part in relative.parts)
+        git_config = relative.as_posix() == ".git/config"
+        if in_ignored and not git_config:
+            # Nome sensivel de qualquer tipo (arquivo, diretorio, fifo,
+            # symlink quebrado) dentro de pasta ignorada e achado; o
+            # conteudo ignorado nao e aberto. Falha de lstat aqui nao
+            # perde nada alem do nome, que ja foi conferido.
+            if _is_sensitive_name(path):
+                add(relative, "sensitive-file")
+            try:
+                return stat.S_ISDIR(os.lstat(path).st_mode)
+            except OSError:
+                return False
+        try:
+            entry_stat = os.lstat(path)
+        except OSError:
+            add(relative, "scan-error",
+                "nao foi possivel inspecionar; nao varrido")
+            return False
+        mode = entry_stat.st_mode
+        if stat.S_ISLNK(mode):
+            # Não seguir symlink p/ fora da raiz auditada.
+            try:
+                target = path.resolve()
+            except (OSError, RuntimeError):
+                # Loop de symlink levanta RuntimeError no resolve.
+                add(relative, "scan-error",
+                    "nao foi possivel resolver symlink; alvo nao varrido")
+                return False
+            if not target.is_relative_to(root_resolved):
+                add(relative, "symlink-outside-root")
+                return False
+            if not path.exists():
+                # Symlink quebrado: alvo nunca varrido, não é limpo.
+                add(relative, "scan-error",
+                    "symlink quebrado; alvo nao varrido")
+                return False
+            if _is_sensitive_name(target) and not _is_sensitive_name(path):
+                # Atalho com nome inocente p/ arquivo sensível binário.
+                add(relative, "sensitive-file")
+            try:
+                target_stat = os.stat(path)
+            except OSError:
+                add(relative, "scan-error",
+                    "nao foi possivel inspecionar alvo; nao varrido")
+                return False
+            if stat.S_ISREG(target_stat.st_mode):
+                process_file(path, relative, in_ignored, target_stat)
+            elif _is_sensitive_name(path):
+                add(relative, "sensitive-file")
+            elif not stat.S_ISDIR(target_stat.st_mode):
+                add(relative, "scan-error",
+                    "arquivo nao regular; nao varrido")
+            # Symlink p/ diretorio dentro da raiz: nao desce (o alvo e
+            # varrido pelo caminho real, sem duplicar nem ciclar).
+            return False
+        if stat.S_ISDIR(mode):
+            # Diretório com nome sensível (credentials.json/) e achado;
+            # desce mesmo assim p/ varrer o conteudo.
+            if _is_sensitive_name(path):
+                add(relative, "sensitive-file")
+            return True
+        if stat.S_ISREG(mode):
+            process_file(path, relative, in_ignored, entry_stat)
+            return False
+        # Fifo/device/socket (nunca aberto: abrir fifo travaria) não é
+        # limpo silencioso.
+        if _is_sensitive_name(path):
+            add(relative, "sensitive-file")
+        else:
+            add(relative, "scan-error",
+                "arquivo nao regular; nao varrido")
+        return False
+
+    # Travessia iterativa com os.scandir (equivalente a os.walk com
+    # onerror): rglob engolia erro de leitura de diretorio em silencio
+    # e a subarvore ilegivel passava por limpa. Erro de scandir vira
+    # scan-error explicito, inclusive em pasta ignorada (la, o que se
+    # perde e a conferencia de nomes sensiveis) e na raiz. Pilha
+    # explicita: profundidade da arvore nao depende de recursao.
+    # Ordem deterministica: nomes ordenados por nivel, descendo no
+    # diretorio antes dos irmaos seguintes (ordem lexicografica).
+    stack: list[tuple[Path, object]] = [(root, None)]
+    while stack and not truncated:
+        dir_path, names = stack[-1]
+        if names is None:
+            try:
+                with os.scandir(dir_path) as entries:
+                    names = iter(sorted(entry.name for entry in entries))
+            except OSError:
+                # Sem ecoar a excecao: a mensagem pode trazer caminho
+                # absoluto com segredo em nome de pasta.
+                relative = Path(".") if dir_path == root \
+                    else dir_path.relative_to(root)
+                add(relative, "scan-error",
+                    "erro ao ler diretorio; conteudo nao varrido")
+                stack.pop()
+                continue
+            stack[-1] = (dir_path, names)
+        try:
+            name = next(names)  # type: ignore[arg-type]
+        except StopIteration:
+            stack.pop()
+            continue
+        path = dir_path / name
+        if process_entry(path, path.relative_to(root)):
+            stack.append((path, None))
     if truncated:
         # Truncamento nunca silencioso: quem audita precisa saber que não viu tudo.
-        findings.append({"path": ".", "kind": "scan-truncated",
-                         "detail": f"limite de {max_files} arquivos atingido"})
+        add(Path("."), "scan-truncated",
+            f"limite de {max_files} arquivos atingido")
+    if hardlink_omitted:
+        add(Path("."), "scan-truncated",
+            f"limite de {_MAX_HARDLINK_FINDINGS} achados hardlink "
+            "atingido; demais omitidos")
     return findings
 
 

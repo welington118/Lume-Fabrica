@@ -56,6 +56,10 @@ class Agent:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip() or len(value) > 300:
                 raise ValueError(f"agent.{name} vazio ou maior que 300 caracteres")
+            if any(ord(c) < 32 or ord(c) == 127 for c in value):
+                # Nome/responsabilidade com \n/NUL gravavam e quebravam
+                # status/dashboard/relatorio (sonda agentes 2026-12-31).
+                raise ValueError(f"agent.{name} com caractere de controle")
         if not isinstance(self.capabilities, tuple) or not self.capabilities:
             raise ValueError("agent.capabilities deve ser tupla não vazia")
         if len(set(self.capabilities)) != len(self.capabilities) or any(

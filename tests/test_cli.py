@@ -169,7 +169,11 @@ class CliTest(unittest.TestCase):
         clean = self.root / "limpo"; clean.mkdir()
         self.assertEqual(self.run_json("audit", str(clean))["scanned"], True)
         self.assertFalse(missing["analysis"]["exists"])
-        self.assertEqual(missing["secret_findings"], [])
+        # Antes []: escondia o scan-error do scan interno e parecia
+        # consistente com "varrido e limpo" p/ quem le so findings.
+        self.assertEqual([f["kind"] for f in missing["secret_findings"]],
+                         ["scan-error"])
+        self.assertEqual(missing["finding_count"], 1)
 
         target = app / "build.gradle.kts"
         sha = self.run_json("sha256", str(target))

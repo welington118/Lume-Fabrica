@@ -27,7 +27,7 @@ class TestDashboardHardening(unittest.TestCase):
         fake_token = "ghp_" + "A" * 36
         html = render_dashboard(status(
             projects=[{"name": "x", "authorized_branch": "dev",
-                       "repository": "https://user:senhaFicticia123@github.com/a/b"}],
+                       "repository": "https://user:senha" + "Ficticia123@github.com/a/b"}],
             recent_events=[{"level": "info",
                             "message": f"falha {fake_token} Bearer " + "B" * 30}],
         ))
@@ -40,7 +40,7 @@ class TestDashboardHardening(unittest.TestCase):
         # Literais montados por concatenação: o auto-scan da cópia não
         # pode marcar o próprio teste como segredo.
         texto = redact_text(
-            "https://u:pFicticia@host/x?" + "tok" + "en=abcFicticio123&ok=1 "
+            "https://u:p" + "Ficticia@host/x?" + "tok" + "en=abcFicticio123&ok=1 "
             + "pass" + "word: 'minha senha longa' normal")
         self.assertNotIn("pFicticia", texto)
         self.assertNotIn("abcFicticio123", texto)

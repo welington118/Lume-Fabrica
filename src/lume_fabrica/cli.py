@@ -36,6 +36,21 @@ def _print_error(message: str) -> None:
                      ensure_ascii=False), file=sys.stderr)
 
 
+class _Parser(argparse.ArgumentParser):
+    """Erro de uso tambem e saida compartilhavel: o argparse padrao ecoa
+    o argumento invalido cru em stderr (ex.: --token=<segredo> colado,
+    escolha/int invalido com segredo), vazando o que _print/_print_error
+    redigem. Uso (sem entrada do usuario) sai como antes; a mensagem
+    sai redigida e sem controle/ANSI, rc=2 como antes."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        safe = "".join(char if char >= " " or char == "\t" else "?"
+                       for char in redact_text(str(message)))
+        print(f"{self.prog}: error: {safe}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def _positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
@@ -44,7 +59,7 @@ def _positive_int(value: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="lume-fabrica", description="Fábrica autônoma de desenvolvimento Android.")
+    parser = _Parser(prog="lume-fabrica", description="Fábrica autônoma de desenvolvimento Android.")
     parser.add_argument("--db", default=".lume-fabrica/fabrica.db", help="Banco SQLite da memória técnica.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -87,6 +102,35 @@ def main(argv: list[str] | None = None) -> int:
     sha.add_argument("path")
 
     args = parser.parse_args(argv)
+    if args.command in {"audit", "sha256"}:
+        # Leitura pura nao pode depender do banco: antes, audit com o
+        # banco padrao criava .lume-fabrica/fabrica.db dentro da pasta
+        # auditada (e contava o proprio banco/wal/shm na analise), e
+        # banco invalido bloqueava a auditoria com rc=2 sem JSON.
+        try:
+            if not str(args.path).strip():
+                # Path("") vira "." e auditava o diretorio atual rc=0,
+                # furando a validacao de raiz vazia de analyze/scan.
+                raise ValueError(f"{args.command}: caminho vazio")
+            root = Path(args.path)
+            if args.command == "sha256":
+                _print({"path": args.path, "sha256": sha256_file(root)})
+                return 0
+            # scanned=False distingue "não varrido" de "varrido e limpo";
+            # findings sempre vem do scan (raiz nao-diretorio devolve
+            # scan-error, nao [] fingindo consistente com o interno).
+            scanned = root.is_dir()
+            findings = scan_path_for_secrets(root)
+            _print({"analysis": analyze_project_path(root),
+                    "scanned": scanned,
+                    "secret_findings": findings,
+                    "finding_count": len(findings)})
+            # rc=1 (nao 0): auditoria com achado ou nao varrida nao pode
+            # passar verde no CI; JSON continua impresso p/ evidencia.
+            return 1 if not scanned or findings else 0
+        except (ValueError, OSError) as exc:
+            _print_error(str(exc))
+            return 2
     try:
         store = Store(args.db)
     except (OSError, sqlite3.Error) as exc:
@@ -112,17 +156,6 @@ def main(argv: list[str] | None = None) -> int:
             _print({"task_ids": orchestrator.create_cycle(project, cycle_id=args.cycle_id)})
         elif args.command == "run":
             _print(orchestrator.run_until_idle(max_steps=args.max_steps))
-        elif args.command == "audit":
-            root = Path(args.path)
-            # scanned=False distingue "não varrido" de "varrido e limpo".
-            scanned = root.is_dir()
-            findings = scan_path_for_secrets(root) if scanned else []
-            _print({"analysis": analyze_project_path(root), "scanned": scanned,
-                    "secret_findings": findings})
-            # rc=1 (nao 0): auditoria com achado ou nao varrida nao pode
-            # passar verde no CI; JSON continua impresso p/ evidencia.
-            if not scanned or findings:
-                return 1
         elif args.command == "dashboard":
             output = Path(args.output)
             # Painel é HTML: sem esta guarda, --output apontando p/ o
@@ -153,8 +186,6 @@ def main(argv: list[str] | None = None) -> int:
                 decided_by=args.by, reason=args.reason)
             _print({**approval.__dict__, "status": approval.status.value,
                     "task_status": store.get_task(approval.task_id).status.value})
-        elif args.command == "sha256":
-            _print({"path": args.path, "sha256": sha256_file(Path(args.path))})
     except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
         # Erro de uso/dado (projeto ou aprovacao inexistente, arquivo
         # ausente, validacao): mensagem limpa, sem traceback, rc=2.

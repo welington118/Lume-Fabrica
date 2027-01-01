@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections import Counter
 from pathlib import Path
 
+from .agents import AGENTS_BY_ID
 from .models import Project, Task
 from .security import assert_branch_writable, redact_text, scan_path_for_secrets
 from .store import Store, TaskOwnershipLostError
@@ -30,7 +33,14 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
     Ignora por segmento RELATIVO à raiz (antes: caminho absoluto — projeto
     sob uma pasta "build" era analisado como vazio), não conta symlink que
     aponta p/ fora da raiz e nunca trunca em silêncio: acima de max_files
-    o resultado traz "truncated": True.
+    o resultado traz "truncated": True. Travessia iterativa com os.scandir
+    (sonda cli-audit 2026-12-31): rglob materializava a arvore inteira,
+    engolia erro de leitura de diretorio e o resolve() de loop de symlink
+    levantava RuntimeError cru (traceback na CLI, caminho com segredo em
+    stderr, sem JSON). Contadores explicitos: "ignored_entries" (entrada
+    ignorada, sem descer), "scan_errors" (ilegivel, loop/quebrado,
+    nao-regular, raiz ausente) e "extensions_truncated" (teto de 20
+    extensoes exibidas era corte silencioso, sem flag como marcadores).
     """
     if isinstance(max_files, bool) or not isinstance(max_files, int) \
             or not 1 <= max_files <= 1_000_000:
@@ -40,54 +50,125 @@ def analyze_project_path(root: Path, *, max_files: int = 10_000) -> dict:
     if not isinstance(root, (str, Path)) or not str(root).strip():
         raise ValueError("root deve ser caminho não vazio")
     root = Path(root)
-    if not root.exists():
-        return {"exists": False, "path": redact_text(str(root)), "files": 0}
     ignored = {".git", ".gradle", "build", "node_modules", "__pycache__"}
     extensions: Counter[str] = Counter()
     markers: list[str] = []
     files = 0
     symlinks_skipped = 0
+    ignored_entries = 0
+    scan_errors = 0
     truncated = False
-    try:
-        root_resolved = root.resolve()
-    except OSError:
-        root_resolved = root
-    candidates = [root] if root.is_file() else sorted(root.rglob("*"))
-    for path in candidates:
-        relative = Path(path.name) if path == root else path.relative_to(root)
-        if any(part in ignored for part in relative.parts):
-            continue
-        try:
-            if path.is_symlink() and not path.resolve().is_relative_to(root_resolved):
-                symlinks_skipped += 1
-                continue
-            if not path.is_file():
-                continue
-        except OSError:
-            continue
+
+    def result(exists: bool) -> dict:
+        return {
+            "exists": exists,
+            # Caminho é texto livre gravado como evidência: segmento com
+            # segredo colado não pode sair cru no resultado/status.
+            "path": redact_text(str(root)),
+            "files": files,
+            "extensions": dict(sorted(
+                extensions.items(),
+                key=lambda item: (-item[1], item[0]))[:20]),
+            "extensions_truncated": len(extensions) > 20,
+            "extensions_total": len(extensions),
+            # Teto de marcadores: monorepo com milhares de build.gradle
+            # não pode gerar evidência ilimitada; corte é explícito.
+            "android_markers": sorted(markers)[:100],
+            "android_markers_truncated": len(markers) > 100,
+            "is_android": any("AndroidManifest" in m or "gradle" in m
+                              for m in markers),
+            "truncated": truncated,
+            "symlinks_skipped": symlinks_skipped,
+            "ignored_entries": ignored_entries,
+            "scan_errors": scan_errors,
+        }
+
+    def count_file(path: Path, relative: Path) -> bool:
+        """Conta um arquivo; False se o teto foi atingido (parar)."""
+        nonlocal files, truncated
         if files >= max_files:
             truncated = True
-            break
+            return False
         files += 1
-        extensions[redact_text(path.suffix.lower()) or "(sem extensão)"] += 1
+        extensions[redact_text(path.suffix.lower())
+                   or "(sem extensão)"] += 1
         if path.name in _MARKER_NAMES:
             markers.append(redact_text(str(relative)))
-    return {
-        "exists": True,
-        # Caminho é texto livre gravado como evidência: segmento com
-        # segredo colado não pode sair cru no resultado/status.
-        "path": redact_text(str(root)),
-        "files": files,
-        "extensions": dict(sorted(extensions.items(),
-                                   key=lambda item: (-item[1], item[0]))[:20]),
-        # Teto de marcadores: monorepo com milhares de build.gradle não
-        # pode gerar evidência ilimitada; corte é explícito.
-        "android_markers": sorted(markers)[:100],
-        "android_markers_truncated": len(markers) > 100,
-        "is_android": any("AndroidManifest" in m or "gradle" in m for m in markers),
-        "truncated": truncated,
-        "symlinks_skipped": symlinks_skipped,
-    }
+        return True
+
+    if not root.exists():
+        scan_errors = 1
+        return result(False)
+    try:
+        root_resolved = root.resolve()
+    except (OSError, RuntimeError):
+        root_resolved = root
+    if not root.is_dir():
+        # Raiz arquivo conta como 1; fifo/device nao e analisavel e
+        # nao pode parecer pasta vazia limpa.
+        if root.is_file():
+            count_file(root, Path(root.name))
+        else:
+            scan_errors += 1
+        return result(True)
+
+    # Pilha explicita (profundidade nao depende de recursao), nomes
+    # ordenados por nivel: ordem deterministica.
+    stack: list[tuple[Path, object]] = [(root, None)]
+    while stack and not truncated:
+        dir_path, names = stack[-1]
+        if names is None:
+            try:
+                with os.scandir(dir_path) as entries:
+                    names = iter(sorted(entry.name for entry in entries))
+            except OSError:
+                scan_errors += 1
+                stack.pop()
+                continue
+            stack[-1] = (dir_path, names)
+        try:
+            name = next(names)  # type: ignore[arg-type]
+        except StopIteration:
+            stack.pop()
+            continue
+        path = dir_path / name
+        relative = path.relative_to(root)
+        if name in ignored:
+            ignored_entries += 1
+            continue
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            scan_errors += 1
+            continue
+        if stat.S_ISLNK(mode):
+            try:
+                target = path.resolve()
+            except (OSError, RuntimeError):
+                # Loop de symlink: RuntimeError, nao OSError.
+                scan_errors += 1
+                continue
+            if not target.is_relative_to(root_resolved):
+                symlinks_skipped += 1
+                continue
+            if not path.exists():
+                scan_errors += 1  # quebrado: alvo nunca analisado
+                continue
+            if path.is_file():
+                count_file(path, relative)
+            elif path.is_dir():
+                # Link p/ diretorio interno: conteudo conta pelo
+                # caminho real, sem duplicar nem ciclar.
+                symlinks_skipped += 1
+            else:
+                scan_errors += 1
+        elif stat.S_ISDIR(mode):
+            stack.append((path, None))
+        elif stat.S_ISREG(mode):
+            count_file(path, relative)
+        else:
+            scan_errors += 1  # fifo/device/socket: nao analisado
+    return result(True)
 
 
 class Orchestrator:
@@ -202,6 +283,20 @@ class Orchestrator:
         return results
 
     def _execute(self, task: Task) -> dict:
+        # Dono do kind conferido na execucao: tarefa de agente extra,
+        # apagado ou trocado (documentation rodando security-audit)
+        # executava igual, capabilities nunca eram consultadas (sonda
+        # agentes 2026-12-31). Capabilities sao declaracao, nao
+        # autorizacao; o mapa kind->agente do CYCLE e a regra.
+        owner = {kind: agent for agent, kind, _ in CYCLE}.get(task.kind)
+        if owner is None:
+            raise ValueError(f"Tipo de tarefa desconhecido: {task.kind}")
+        if task.agent_id not in AGENTS_BY_ID:
+            raise ValueError(f"Agente nao canonico nao executa: {task.agent_id!r}")
+        if task.agent_id != owner:
+            raise ValueError(
+                f"Tarefa {task.kind!r} pertence ao agente {owner!r}, "
+                f"nao a {task.agent_id!r}")
         project = self.store.get_project(task.project_id)
         root = Path(project.local_path).expanduser() if project.local_path else None
 

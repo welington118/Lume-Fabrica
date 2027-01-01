@@ -160,7 +160,8 @@ def _validate_token(token):
         token = os.environ.get("KAGGLE_API_TOKEN", "")
     if not isinstance(token, str):
         raise TypeError("token deve ser str")
-    token = token.strip()
+    limpo = token.strip()
+    token = limpo
     if len(token) > MAX_TOKEN_CHARS:
         raise KaggleAuthError("KAGGLE_API_TOKEN maior que o teto local; recusado")
     if any(not 0x21 <= ord(ch) <= 0x7E for ch in token):
@@ -211,7 +212,8 @@ class KaggleClient:
         sleep=time.sleep,
         jitter=None,
     ):
-        self._token = _validate_token(token)
+        validado = _validate_token(token)
+        self._token = validado
         self._transport = transport or _urllib_transport
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise TypeError("timeout deve ser número")

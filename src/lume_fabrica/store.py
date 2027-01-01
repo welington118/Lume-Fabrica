@@ -7,7 +7,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .agents import AGENTS
+from .agents import AGENTS, AGENTS_BY_ID
 from .models import Approval, ApprovalStatus, Project, Task, TaskStatus
 from .security import PROTECTED_BRANCHES, normalize_branch, redact_text
 
@@ -446,8 +446,12 @@ class Store:
         try:
             # Existência com erro nomeado (FK continua como rede de segurança).
             self.get_project(project_id)  # KeyError se não cadastrado
-            if self.db.execute("SELECT 1 FROM agents WHERE id=?",
-                               (agent_id,)).fetchone() is None:
+            # Canonico, nao "existe no banco": agente extra/adulterado
+            # inserido direto no SQLite era aceito e executava tarefas
+            # (sonda agentes 2026-12-31, agente 'rogue' com capabilities
+            # push/merge). Capabilities declaradas nao autorizam nada;
+            # quem executa e o kind, com dono conferido no orquestrador.
+            if agent_id not in AGENTS_BY_ID:
                 raise KeyError(f"Agente não cadastrado: {agent_id}")
             for dep in deps:
                 # Dependência precisa preexistir: aresta só p/ tarefa mais antiga,
@@ -1436,6 +1440,30 @@ class Store:
                 self.db.execute("ROLLBACK")
             raise
 
+    def _agents_status(self, clean) -> list[dict]:
+        # Capabilities nao apareciam no status: divergencia banco x
+        # registro canonico era invisivel (sonda agentes 2026-12-31).
+        # Mostra o gravado, parseado estrito; invalido vira flag, nao
+        # excecao nem valor inventado. canonical=False marca extra.
+        rows = clean(self.db.execute(
+            "SELECT id,name,responsibility,capabilities FROM agents "
+            "ORDER BY name LIMIT 100"),
+            ("id", "name", "responsibility", "capabilities"))
+        for row in rows:
+            raw = row.pop("capabilities")
+            try:
+                caps = json.loads(raw)
+                if not isinstance(caps, list) or not caps or len(set(caps)) != len(caps) \
+                        or any(not isinstance(c, str) or not re.fullmatch(
+                            r"[a-z][a-z0-9_-]{0,63}", c) for c in caps):
+                    raise ValueError
+                row["capabilities"] = caps
+            except (ValueError, TypeError):
+                row["capabilities"] = []
+                row["capabilities_invalid"] = True
+            row["canonical"] = row.get("id") in AGENTS_BY_ID
+        return rows
+
     def status(self) -> dict:
         # status vira JSON da CLI e HTML do painel (compartilhável): linha
         # antiga/adulterada não pode vazar segredo cru. Contagem só aceita
@@ -1492,10 +1520,7 @@ class Store:
             return {
                 "projects": projects,
                 "projects_total": total("projects"),
-                "agents": clean(self.db.execute(
-                    "SELECT id,name,responsibility FROM agents "
-                    "ORDER BY name LIMIT 100"),
-                    ("id", "name", "responsibility")),
+                "agents": self._agents_status(clean),
                 "agents_total": total("agents"),
                 "tasks_by_status": counts(
                     "tasks", {s.value for s in TaskStatus}),
