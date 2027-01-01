@@ -43,6 +43,7 @@ class ToleranciaGeracaoLote7Test(unittest.TestCase):
         store.claim_next_task()
         store.close()
         raw = sqlite3.connect(db)
+        raw.execute("ALTER TABLE tasks DROP COLUMN claim_generation")
         raw.execute(f"ALTER TABLE tasks ADD COLUMN {CLAUSULA}")
         raw.execute("UPDATE tasks SET claim_generation=1 WHERE id=1")
         raw.execute("UPDATE tasks SET claim_generation=7 WHERE id=2")
@@ -94,12 +95,12 @@ class ToleranciaGeracaoLote7Test(unittest.TestCase):
         claimed = store.claim_next_task()
         store.close()
         self.assertEqual(claimed.id, 2)
-        # Claim antigo nao incrementa a geracao (perda semantica do
-        # rollback); tarefa nova nasce com o DEFAULT 0 da coluna.
-        self.assertEqual(self._geracoes(db), {1: 1, 2: 7, t3: 0})
+        # Lote 8: claim incrementa a geracao (7 -> 8); tarefa nova
+        # nasce com o DEFAULT 0 da coluna.
+        self.assertEqual(self._geracoes(db), {1: 1, 2: 8, t3: 0})
         # Segunda abertura nao bricka o banco.
         Store(db).close()
-        self.assertEqual(self._geracoes(db), {1: 1, 2: 7, t3: 0})
+        self.assertEqual(self._geracoes(db), {1: 1, 2: 8, t3: 0})
 
     def test_legado_sem_coluna_abre_igual(self):
         db = self.root / "legado.db"
@@ -113,7 +114,7 @@ class ToleranciaGeracaoLote7Test(unittest.TestCase):
         self.assertEqual(store.claim_next_task().id, 1)
         cols = [r[1] for r in store.db.execute("PRAGMA table_info(tasks)")]
         store.close()
-        self.assertNotIn("claim_generation", cols)
+        self.assertIn("claim_generation", cols)  # lote 8 migra
 
     def test_definicao_minuscula_e_parenteses_abrem(self):
         # Caixa do tipo nao muda a definicao; DEFAULT (0) e normalizado
@@ -181,11 +182,11 @@ class ToleranciaGeracaoLote7Test(unittest.TestCase):
               "ON tasks(claim_generation)",)),
             ("posicao-trocada",
              lambda ddl: ddl.replace(
-                 "next_attempt_at TEXT\n, " + CLAUSULA,
+                 "next_attempt_at TEXT, " + CLAUSULA,
                  CLAUSULA + ", next_attempt_at TEXT"),
              (), ()),
             ("sem-next-attempt",
-             lambda ddl: ddl.replace("next_attempt_at TEXT\n, ", ""),
+             lambda ddl: ddl.replace("next_attempt_at TEXT, ", ""),
              ("next_attempt_at",), ()),
             ("outra-coluna-desconhecida",
              lambda ddl: ddl[:-1] + ", extra_col TEXT)", (), ()),

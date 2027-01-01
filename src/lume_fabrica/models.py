@@ -93,3 +93,8 @@ class Task:
     result: dict = field(default_factory=dict)
     error: str = ""
     next_attempt_at: str | None = None  # backoff de retry; None = pronta agora
+    # Geracao monotona do claim (sonda contencao-multiprocesso
+    # 2026-12-31): incrementa a cada claim e nunca volta, ao contrario
+    # de attempts (release decrementa, retry de aprovacao zera).
+    # Token de fencing completo = (attempts, claim_generation).
+    claim_generation: int = 0

@@ -8,8 +8,10 @@ from pathlib import Path
 
 from .agents import AGENTS_BY_ID
 from .models import Project, Task
+from .retrying import (RetryBudgetExhaustedError, RetryPolicy,
+                       call_with_retry)
 from .security import assert_branch_writable, redact_text, scan_path_for_secrets
-from .store import Store, TaskOwnershipLostError
+from .store import Store, StoreBusyError, TaskOwnershipLostError
 
 CYCLE = (
     ("architecture", "analyze", "Analisar estrutura e código existente"),
@@ -249,8 +251,39 @@ def audit_completeness(analysis: dict, findings: list[dict], *,
 
 
 class Orchestrator:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, retry_policy=None,
+                 retry_sleep=None, retry_rng=None, is_cancelled=None,
+                 transient_delay_seconds: int = 5):
+        """Retry so p/ operacao idempotente/fenced do Store sob
+        StoreBusyError (sonda retry-backoff 2026-12-31): recover,
+        claim, complete/fail com expected_attempts, leituras e
+        add_report com chave. _execute nunca e repetido (efeito pode
+        nao ser idempotente); busy esgotado dentro dele libera o
+        claim sem consumir tentativa (release_claim). sleep/rng/
+        cancelamento injetaveis p/ teste deterministico."""
         self.store = store
+        self.retry_policy = retry_policy if retry_policy is not None \
+            else RetryPolicy()
+        if not isinstance(self.retry_policy, RetryPolicy):
+            raise ValueError("retry_policy deve ser RetryPolicy")
+        self._retry_sleep = retry_sleep
+        self._retry_rng = retry_rng
+        self._is_cancelled = is_cancelled
+        if isinstance(transient_delay_seconds, bool) \
+                or not isinstance(transient_delay_seconds, int) \
+                or not 0 <= transient_delay_seconds <= 3600:
+            raise ValueError(
+                "transient_delay_seconds deve ser inteiro entre 0 e 3600")
+        self.transient_delay_seconds = transient_delay_seconds
+
+    def _store_call(self, fn):
+        kwargs = {"idempotent": True, "policy": self.retry_policy,
+                  "is_cancelled": self._is_cancelled}
+        if self._retry_sleep is not None:
+            kwargs["sleep"] = self._retry_sleep
+        if self._retry_rng is not None:
+            kwargs["rng"] = self._retry_rng
+        return call_with_retry(fn, **kwargs)
 
     def create_cycle(self, project: Project, *, cycle_id: str) -> list[int]:
         """Create the autonomous cycle as dependent, idempotent tasks.
@@ -285,49 +318,95 @@ class Orchestrator:
         return ids
 
     def run_once(self) -> dict:
-        self.store.recover_interrupted()
-        task = self.store.claim_next_task()
+        # Busy esgotado em recover/claim: nada foi reivindicado nem
+        # consumido; devolver store_busy tipado em vez de propagar e
+        # matar a drenagem/CLI. Cancelamento propaga (pedido do dono).
+        try:
+            self._store_call(self.store.recover_interrupted)
+            task = self._store_call(self.store.claim_next_task)
+        except RetryBudgetExhaustedError as exc:
+            return {"ran": False, "status": "store_busy",
+                    "reason": "Banco ocupado alem do orcamento de retry; "
+                              "nenhuma tarefa reivindicada.",
+                    "error": redact_text(str(exc))}
         if task is None:
             return {"ran": False, "reason": "Nenhuma tarefa pronta (fila vazia ou dependências pendentes)."}
         try:
             result = self._execute(task)
+        except (StoreBusyError, RetryBudgetExhaustedError) as exc:
+            # Transitorio do Store dentro da execucao (leitura ou
+            # add_report com chave, ja com retry interno esgotado):
+            # nao e falha da tarefa. Liberar o claim sem consumir a
+            # tentativa; se nem liberar der, tarefa fica 'running'
+            # (honesto) p/ recover, sem fingir pending/failed.
+            error = redact_text(f"StoreBusyError: {exc}")
+            try:
+                status = self._store_call(lambda: self.store.release_claim(
+                    task.id, f"Transitorio do banco: {error}",
+                    expected_attempts=task.attempts,
+                    expected_generation=getattr(
+                        task, "claim_generation", None),
+                    delay_seconds=self.transient_delay_seconds))
+            except TaskOwnershipLostError as lost:
+                return {"ran": True, "task_id": task.id,
+                        "status": "ownership_lost",
+                        "error": redact_text(str(lost))}
+            except RetryBudgetExhaustedError:
+                return {"ran": True, "task_id": task.id,
+                        "status": "store_busy", "error": error}
+            return {"ran": True, "task_id": task.id,
+                    "status": status.value, "transient": "store_busy",
+                    "error": error}
         except Exception as exc:  # preserve evidence, retry up to the configured limit
             # Mensagem de exceção pode embutir caminho/comando com segredo;
             # evidência de falha também é artefato compartilhável.
             error = redact_text(f"{type(exc).__name__}: {exc}")
-            try:
-                status = self.store.fail_task(
-                    task.id, error, expected_attempts=task.attempts)
-            except TaskOwnershipLostError as lost:
-                # Outro worker reivindicou a tarefa (recover durante a
-                # execucao): nao falhar a tentativa dele nem fingir sucesso.
-                return {"ran": True, "task_id": task.id,
-                        "status": "ownership_lost",
-                        "error": redact_text(str(lost))}
-            return {"ran": True, "task_id": task.id, "status": status.value, "error": error}
+            return self._fail(task, error)
         try:
-            self.store.complete_task(task.id, result,
-                                     expected_attempts=task.attempts)
+            # Fencing repetido a cada tentativa: se a posse mudou
+            # durante o backoff, OwnershipLost (nao retryable) recusa.
+            self._store_call(lambda: self.store.complete_task(
+                task.id, result, expected_attempts=task.attempts,
+                expected_generation=getattr(
+                    task, "claim_generation", None)))
         except TaskOwnershipLostError as lost:
             return {"ran": True, "task_id": task.id,
                     "status": "ownership_lost",
                     "error": redact_text(str(lost))}
+        except RetryBudgetExhaustedError as exc:
+            # Resultado executado mas nao gravado: nao falhar a
+            # tarefa (consumiria tentativa e reexecutaria efeito);
+            # fica 'running' p/ recover/fencing decidir.
+            return {"ran": True, "task_id": task.id,
+                    "status": "store_busy",
+                    "error": redact_text(str(exc))}
         except ValueError as exc:
             # Result recusado na gravacao (ex.: acima do teto) nao pode
             # propagar e deixar a tarefa 'running' ate o recover de
             # 60 min nem parar a drenagem das demais (sonda idle F):
             # registrar como falha da tentativa, com retry limitado.
             error = redact_text(f"Resultado recusado: {type(exc).__name__}: {exc}")
-            try:
-                status = self.store.fail_task(
-                    task.id, error, expected_attempts=task.attempts)
-            except TaskOwnershipLostError as lost:
-                return {"ran": True, "task_id": task.id,
-                        "status": "ownership_lost",
-                        "error": redact_text(str(lost))}
-            return {"ran": True, "task_id": task.id, "status": status.value,
-                    "error": error}
+            return self._fail(task, error)
         return {"ran": True, "task_id": task.id, "status": "done", "result": result}
+
+    def _fail(self, task: Task, error: str) -> dict:
+        try:
+            status = self._store_call(lambda: self.store.fail_task(
+                task.id, error, expected_attempts=task.attempts,
+                expected_generation=getattr(
+                    task, "claim_generation", None)))
+        except TaskOwnershipLostError as lost:
+            # Outro worker reivindicou a tarefa (recover durante a
+            # execucao): nao falhar a tentativa dele nem fingir sucesso.
+            return {"ran": True, "task_id": task.id,
+                    "status": "ownership_lost",
+                    "error": redact_text(str(lost))}
+        except RetryBudgetExhaustedError as exc:
+            return {"ran": True, "task_id": task.id,
+                    "status": "store_busy",
+                    "error": redact_text(str(exc))}
+        return {"ran": True, "task_id": task.id,
+                "status": status.value, "error": error}
 
     def run_until_idle(self, *, max_steps: int = 100) -> list[dict]:
         """Drena ate nao haver tarefa reivindicavel ou max_steps.
@@ -348,10 +427,16 @@ class Orchestrator:
             raise ValueError("max_steps deve ser inteiro >= 1")
         results = []
         for _ in range(max_steps):
+            if self._is_cancelled is not None and self._is_cancelled():
+                break  # cancelamento entre passos: devolver o feito
             result = self.run_once()
             if not result["ran"]:
                 break
             results.append(result)
+            if result.get("status") == "store_busy":
+                # Banco ocupado alem do orcamento: insistir queimaria
+                # max_steps em loop quente contra a mesma trava.
+                break
             # Falha terminal de uma tarefa NAO para a drenagem: antes o
             # break deixava tarefas boas independentes pending para
             # sempre com 1 worker (sonda idle C). Dependentes da que
@@ -374,7 +459,8 @@ class Orchestrator:
             raise ValueError(
                 f"Tarefa {task.kind!r} pertence ao agente {owner!r}, "
                 f"nao a {task.agent_id!r}")
-        project = self.store.get_project(task.project_id)
+        project = self._store_call(
+            lambda: self.store.get_project(task.project_id))
         root = Path(project.local_path).expanduser() if project.local_path else None
 
         if task.kind == "analyze":
@@ -440,7 +526,7 @@ class Orchestrator:
                     "publish_automatically": False}
 
         if task.kind == "report":
-            status = self.store.status()
+            status = self._store_call(self.store.status)
             # Relatório é artefato compartilhável: status traz texto livre
             # (eventos, repositório) que pode conter segredo colado.
             body = redact_text(
@@ -452,9 +538,9 @@ class Orchestrator:
             # concluir a tarefa reexecuta o efeito; sem chave gravava um
             # 2o relatorio (sonda run_until_idle E). Primeira gravacao
             # vence; corpo e snapshot do 1o efeito.
-            report_id = self.store.add_report(
+            report_id = self._store_call(lambda: self.store.add_report(
                 project.id, redact_text(f"Ciclo {project.name}"), body,
-                idempotency_key=f"task:{task.id}:report")
+                idempotency_key=f"task:{task.id}:report"))
             return {"report_id": report_id}
 
         raise ValueError(f"Tipo de tarefa desconhecido: {task.kind}")

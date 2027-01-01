@@ -361,7 +361,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   error TEXT NOT NULL DEFAULT '',
   idempotency_key TEXT UNIQUE,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT,
-  next_attempt_at TEXT
+  next_attempt_at TEXT, claim_generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS task_dependencies (
   task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -416,7 +416,8 @@ _EXPECTED_COLUMNS = {
               ("payload", "TEXT", 0), ("result", "TEXT", 0),
               ("error", "TEXT", 0), ("idempotency_key", "TEXT", 0),
               ("created_at", "TEXT", 0), ("updated_at", "TEXT", 0),
-              ("started_at", "TEXT", 0), ("next_attempt_at", "TEXT", 0)),
+              ("started_at", "TEXT", 0), ("next_attempt_at", "TEXT", 0),
+              ("claim_generation", "INTEGER", 0)),
     "task_dependencies": (("task_id", "INTEGER", 1),
                           ("depends_on", "INTEGER", 2)),
     "events": (("id", "INTEGER", 1), ("task_id", "INTEGER", 0),
@@ -433,7 +434,7 @@ _EXPECTED_COLUMNS = {
                 ("created_at", "TEXT", 0), ("idempotency_key", "TEXT", 0)),
 }
 _MIGRATABLE_COLUMNS = {
-    "tasks": {"next_attempt_at"},
+    "tasks": {"next_attempt_at", "claim_generation"},
     "approvals": {"payload_hash", "decided_by", "reason", "retry_count",
                   "expires_at"},
     "reports": {"idempotency_key"},
@@ -457,7 +458,11 @@ _ALLOWED_INDEXES = {"reports_idempotency_key",
 # rollback: o fencing so volta a avancar no roll-forward). A
 # tolerancia so ajuda se adotada junto do lote 7, antes de o lote 8
 # migrar o banco; banco ja recusado exige atualizar o codigo.
-_TOLERATED_FUTURE_COLUMNS = {"tasks": {"claim_generation"}}
+# Lote 8: claim_generation virou coluna esperada de tasks; a
+# tolerancia de rollback do lote 7 encerra aqui (senao a ordem
+# esperada recusa todo banco migrado). A validacao exata da
+# definicao continua em _validate_tolerated_future_column.
+_TOLERATED_FUTURE_COLUMNS = {}
 
 
 class ApprovalUnavailableError(ValueError):
@@ -1060,6 +1065,12 @@ class Store:
             columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
             if "next_attempt_at" not in columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT")
+            if "claim_generation" not in columns:
+                # Fencing monotono (sonda contencao-multiprocesso):
+                # banco anterior migra com geracao 0; proximo claim = 1.
+                self.db.execute(
+                    "ALTER TABLE tasks ADD COLUMN claim_generation "
+                    "INTEGER NOT NULL DEFAULT 0")
             # Migração approvals (bancos Fase 1 sem colunas de decisão).
             acols = {r[1] for r in self.db.execute("PRAGMA table_info(approvals)")}
             for name, ddl in {"payload_hash":"TEXT NOT NULL DEFAULT ''",
@@ -1584,6 +1595,7 @@ class Store:
                 claimed = self.db.execute(
                     """UPDATE tasks
                        SET status='running', attempts=attempts+1,
+                           claim_generation=claim_generation+1,
                            started_at=?, updated_at=?, next_attempt_at=NULL
                        WHERE id=? AND status='pending'
                        RETURNING *""",
@@ -1645,6 +1657,10 @@ class Store:
                 next_attempt_at=_iso_utc(
                     row["next_attempt_at"] if "next_attempt_at" in row.keys() else None,
                     "task.next_attempt_at"),
+                claim_generation=_int_field(
+                    row["claim_generation"]
+                    if "claim_generation" in row.keys() else 0,
+                    "task.claim_generation", 0, 2**63 - 1),
             )
         except ValueError as exc:
             raise ValueError(
@@ -1666,8 +1682,28 @@ class Store:
             raise ValueError("expected_attempts deve ser inteiro entre 1 e 20")
         return value
 
+    @staticmethod
+    def _expected_generation(value) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 1 <= value <= 2**63 - 1:
+            raise ValueError(
+                "expected_generation deve ser inteiro positivo")
+        return value
+
+    @staticmethod
+    def _ownership_lost(task_id, expected, generation, task, verb):
+        return TaskOwnershipLostError(
+            f"Tarefa {task_id}: tentativa {expected} "
+            f"(geracao {generation}) nao e mais a dona "
+            f"(status '{task.status.value}', attempts {task.attempts}, "
+            f"geracao {task.claim_generation}); {verb} do worker "
+            f"antigo recusada.")
+
     def complete_task(self, task_id: int, result: dict, *,
-                      expected_attempts: int | None = None) -> None:
+                      expected_attempts: int | None = None,
+                      expected_generation: int | None = None) -> None:
         """Só running -> done, uma vez. Antes, tarefa pending virava done sem
         nunca ser reivindicada, done tinha a evidência (result) sobrescrita
         por uma segunda chamada e id inexistente era no-op silencioso.
@@ -1677,7 +1713,18 @@ class Store:
         tentativa do outro com o resultado velho (sonda workers d1); com
         ele, a divergência levanta TaskOwnershipLostError sem mutar nada.
         Chamador direto sem o token segue sem fencing (compatibilidade);
-        o orquestrador sempre passa o token do claim."""
+        o orquestrador sempre passa o token do claim.
+
+        Token completo (sonda contencao-multiprocesso 2026-12-31):
+        attempts sozinho NAO e unico -- release_claim decrementa e o
+        proximo claim reutiliza o mesmo attempts, logo worker antigo
+        concluía o claim novo (provado entre processos). O token do
+        orquestrador e (expected_attempts, expected_generation), com
+        claim_generation monotona por claim. Com o token completo,
+        repetir complete com o MESMO resultado apos commit sem ack e
+        idempotente (sucesso sem novo evento); resultado divergente
+        com o mesmo token e recusado sem sobrescrever. Sem generation
+        o comportamento legado se mantem (fencing parcial)."""
         _strict_json_object(result, "result")
         try:
             result_json = json.dumps(result, ensure_ascii=False, allow_nan=False)
@@ -1689,6 +1736,7 @@ class Store:
             # sobre evidencia quebrada (sonda b1). Recusar mantem running.
             raise ValueError("result maior que 1000000 caracteres serializado")
         expected = self._expected_attempts(expected_attempts)
+        generation = self._expected_generation(expected_generation)
         # Leitura e UPDATE na mesma transacao (propria ou do chamador):
         # antes a leitura era fora e o `with self.db` commitava a
         # transacao externa do chamador (sonda workers g2).
@@ -1697,6 +1745,25 @@ class Store:
             self.db.execute("BEGIN IMMEDIATE")
         try:
             task = self.get_task(task_id)  # KeyError se não existe
+            if generation is not None \
+                    and task.claim_generation != generation:
+                raise self._ownership_lost(
+                    task_id, expected, generation, task, "conclusao")
+            if task.status is TaskStatus.DONE and expected is not None \
+                    and generation is not None \
+                    and task.attempts == expected:
+                # Commit anterior sem ack: mesmo token + mesmo resultado
+                # = repeticao idempotente; divergente nunca sobrescreve.
+                stored = json.dumps(task.result, ensure_ascii=False,
+                                    sort_keys=True, allow_nan=False)
+                incoming = json.dumps(result, ensure_ascii=False,
+                                      sort_keys=True, allow_nan=False)
+                if stored != incoming:
+                    raise self._ownership_lost(
+                        task_id, expected, generation, task, "conclusao")
+                if own_tx:
+                    self.db.execute("COMMIT")
+                return
             if expected is not None and (
                     task.attempts != expected
                     or task.status is not TaskStatus.RUNNING):
@@ -1707,8 +1774,10 @@ class Store:
             cursor = self.db.execute(
                 """UPDATE tasks SET status='done', result=?, error='',
                    next_attempt_at=NULL, updated_at=?
-                   WHERE id=? AND status='running' AND attempts=?""",
-                (result_json, _now(), task_id, task.attempts),
+                   WHERE id=? AND status='running' AND attempts=?
+                     AND claim_generation=?""",
+                (result_json, _now(), task_id, task.attempts,
+                 task.claim_generation),
             )
             if cursor.rowcount != 1:
                 raise ValueError(
@@ -1724,7 +1793,8 @@ class Store:
 
     def fail_task(self, task_id: int, error: str, *,
                   backoff_seconds: int | None = None,
-                  expected_attempts: int | None = None) -> TaskStatus:
+                  expected_attempts: int | None = None,
+                  expected_generation: int | None = None) -> TaskStatus:
         """Falha volta p/ fila só após backoff exponencial (None = automático).
 
         backoff_seconds explícito (ex.: 0) existe p/ testes e decisão manual;
@@ -1732,6 +1802,10 @@ class Store:
         expected_attempts: fencing igual ao de complete_task — sem ele,
         worker antigo falhava a tentativa nova de outro worker (sonda
         workers d3) e o destino pending/failed saía de leitura velha.
+        Com o token completo (attempts+generation), repetir fail com o
+        mesmo erro apos commit sem ack devolve o status ja gravado sem
+        consumir de novo nem estender o backoff (sonda
+        contencao-multiprocesso); erro divergente e recusado.
         """
         if not isinstance(error, str) or not error.strip():
             raise ValueError("error vazio: falha sem evidência não é registrada")
@@ -1753,11 +1827,25 @@ class Store:
             marker = "… [truncado]"
             error = error[:100_000 - len(marker)] + marker
         expected = self._expected_attempts(expected_attempts)
+        generation = self._expected_generation(expected_generation)
         own_tx = not self.db.in_transaction
         if own_tx:
             self.db.execute("BEGIN IMMEDIATE")
         try:
             task = self.get_task(task_id)
+            if generation is not None \
+                    and task.claim_generation != generation:
+                raise self._ownership_lost(
+                    task_id, expected, generation, task, "falha")
+            if expected is not None and generation is not None \
+                    and task.attempts == expected and task.status in (
+                        TaskStatus.PENDING, TaskStatus.FAILED):
+                if task.error != error:
+                    raise self._ownership_lost(
+                        task_id, expected, generation, task, "falha")
+                if own_tx:
+                    self.db.execute("COMMIT")
+                return task.status  # repeticao idempotente, sem mutar
             if expected is not None and (
                     task.attempts != expected
                     or task.status is not TaskStatus.RUNNING):
@@ -1781,9 +1869,10 @@ class Store:
             cursor = self.db.execute(
                 """UPDATE tasks SET status=?, error=?, started_at=NULL,
                    next_attempt_at=?, updated_at=?
-                   WHERE id=? AND status='running' AND attempts=?""",
+                   WHERE id=? AND status='running' AND attempts=?
+                     AND claim_generation=?""",
                 (status.value, error, next_attempt_at, _now(), task_id,
-                 task.attempts),
+                 task.attempts, task.claim_generation),
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Tarefa {task_id} mudou de estado; falha recusada.")
@@ -1795,6 +1884,90 @@ class Store:
             if own_tx:
                 self.db.execute("COMMIT")
             return status
+        except BaseException:
+            if own_tx and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def release_claim(self, task_id: int, reason: str, *,
+                      expected_attempts: int,
+                      delay_seconds: int = 5,
+                      expected_generation: int | None = None) -> TaskStatus:
+        """Devolve claim por transitorio SEM consumir a tentativa.
+
+        Sonda retry-backoff 2026-12-31: StoreBusyError dentro da
+        execucao (leitura/add_report sob trava) caia no fail_task:
+        consumia tentativa, adiava 30 s+ e com max_attempts=1 virava
+        'failed' terminal por trava momentanea. Aqui attempts volta
+        ao valor pre-claim e a tarefa reentra 'pending' apos
+        delay_seconds curto (nao e loop quente no run_until_idle nem
+        o backoff de falha real). Fencing obrigatorio
+        (expected_attempts do claim): posse perdida recusa sem mutar.
+        So p/ transitorio antes de efeito nao idempotente: quem ja
+        executou efeito nao pode liberar p/ reexecucao (duplicaria);
+        nesse caso a tarefa fica 'running' p/ recover/fencing.
+        Com expected_generation (token completo), repetir o release
+        apos commit sem ack e idempotente: pending com attempts ja
+        decrementado e mesmo motivo devolve pending sem decrementar
+        de novo; apos novo claim a geracao muda e o token antigo e
+        recusado (sonda contencao-multiprocesso)."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason vazio: liberacao sem evidencia")
+        if isinstance(delay_seconds, bool) \
+                or not isinstance(delay_seconds, int) \
+                or not 0 <= delay_seconds <= BACKOFF_MAX_SECONDS:
+            raise ValueError(
+                f"delay_seconds deve ser inteiro entre 0 e "
+                f"{BACKOFF_MAX_SECONDS}")
+        expected = self._expected_attempts(expected_attempts)
+        if expected is None:
+            raise ValueError("expected_attempts e obrigatorio (fencing)")
+        generation = self._expected_generation(expected_generation)
+        reason = reason.replace("\x00", "�")[:1000]
+        own_tx = not self.db.in_transaction
+        if own_tx:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            task = self.get_task(task_id)
+            if generation is not None \
+                    and task.claim_generation != generation:
+                raise self._ownership_lost(
+                    task_id, expected, generation, task, "liberacao")
+            if generation is not None \
+                    and task.status is TaskStatus.PENDING \
+                    and task.attempts == expected - 1 \
+                    and task.error == reason:
+                if own_tx:
+                    self.db.execute("COMMIT")
+                return TaskStatus.PENDING  # ja liberado; nao decrementar 2x
+            if task.attempts != expected \
+                    or task.status is not TaskStatus.RUNNING:
+                raise TaskOwnershipLostError(
+                    f"Tarefa {task_id}: tentativa {expected} não é mais a "
+                    f"dona (status '{task.status.value}', attempts "
+                    f"{task.attempts}); liberacao do worker antigo recusada.")
+            next_attempt_at = None
+            if delay_seconds:
+                next_attempt_at = (datetime.now(UTC)
+                                   + timedelta(seconds=delay_seconds)
+                                   ).isoformat()
+            cursor = self.db.execute(
+                """UPDATE tasks SET status='pending',
+                       attempts=attempts-1, error=?, started_at=NULL,
+                       next_attempt_at=?, updated_at=?
+                   WHERE id=? AND status='running' AND attempts=?
+                     AND claim_generation=?""",
+                (reason, next_attempt_at, _now(), task_id, expected,
+                 task.claim_generation),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    f"Tarefa {task_id} mudou de estado; liberacao recusada.")
+            self._event(task_id, "warning",
+                        f"Claim liberado sem consumir tentativa: {reason}")
+            if own_tx:
+                self.db.execute("COMMIT")
+            return TaskStatus.PENDING
         except BaseException:
             if own_tx and self.db.in_transaction:
                 self.db.execute("ROLLBACK")
