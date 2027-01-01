@@ -10,6 +10,14 @@ exige revisão do caminho legítimo e de suas guardas:
   O_CREAT|O_EXCL|O_NOFOLLOW, hash conferido, rollback do que criou —
   unlink/rmdir só de entradas criadas pela própria cópia);
 - store.py: mkdir do pai + sqlite3.connect no caminho configurado;
+  backup_to grava snapshot em temporario imprevisivel marcado com o
+  pid O_EXCL 0600 (os.open x2: criar e fsync), sqlite3.connect no
+  temporario, hardlink_to atomico p/ o destino novo (nunca
+  sobrescreve), unlink do temporario que ele mesmo criou e unlink
+  de orfao na limpeza oportunista (so nome exato de temporario,
+  arquivo regular via lstat, pid dono morto + mtime >=1 h ou legado
+  sem pid >=24 h; temporario de execucao viva nunca apagado -
+  revisado na sonda backup-residuais 2026-12-31);
 - simulated_operation.py / android_mock_pipeline.py: só dentro do
   workdir resolvido, plano/spec vinculados à aprovação, _validate_*
   recusa absoluto/".."/symlink/sensível/ignorado antes de aplicar,
@@ -59,8 +67,11 @@ EXPECTED = Counter({
     ("simulated_operation.py", "unlink"): 2,
     ("simulated_operation.py", "write"): 1,
     ("simulated_operation.py", "write_bytes"): 1,
-    ("store.py", "mkdir"): 1,
-    ("store.py", "sqlite3.connect"): 1,
+    ("store.py", "mkdir"): 2,
+    ("store.py", "os.open"): 2,
+    ("store.py", "sqlite3.connect"): 2,
+    ("store.py", "unlink"): 2,
+    ("store.py", "hardlink_to"): 1,
     ("workspace_evidence.py", "mkdir"): 1,
     ("workspace_evidence.py", "os.fchmod"): 3,
     ("workspace_evidence.py", "os.fdopen"): 3,

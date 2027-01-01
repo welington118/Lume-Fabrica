@@ -102,6 +102,11 @@ def main(argv: list[str] | None = None) -> int:
     sha = sub.add_parser("sha256", help="Calcula o SHA-256 de um artefato.")
     sha.add_argument("path")
 
+    backup = sub.add_parser(
+        "backup",
+        help="Snapshot consistente do banco (inclui WAL) p/ arquivo novo.")
+    backup.add_argument("output", help="Destino novo; nunca sobrescreve.")
+
     args = parser.parse_args(argv)
     if args.command in {"audit", "sha256"}:
         # Leitura pura nao pode depender do banco: antes, audit com o
@@ -138,9 +143,25 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, OSError) as exc:
             _print_error(str(exc))
             return 2
+    if args.command in {"status", "agents", "approvals", "run", "backup"}:
+        # Relatorio/execucao/backup sobre banco ausente/vazio criava
+        # um banco limpo e saia verde (restauracao parcial/truncada a
+        # zero parecia fabrica nova sem tarefas). Criar e papel de
+        # init/add-project/dashboard (gerador); approve/create-cycle
+        # ja erram rc=2 sem estado. Estes exigem arquivo existente.
+        db_path = Path(args.db)
+        try:
+            present = db_path.is_file() and db_path.stat().st_size > 0
+        except OSError:
+            present = False
+        if not present:
+            _print_error(
+                f"Banco inacessível: {args.db} ausente ou vazio; "
+                "rode init ou restaure um backup válido")
+            return 2
     try:
         store = Store(args.db)
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         # sqlite3.Error (arquivo nao-banco, diretorio, trava) nao e
         # OSError: sem isto vazava traceback rc=1 em vez de erro limpo.
         _print_error(f"Banco inacessível: {exc}")
@@ -184,6 +205,22 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("dashboard: --output não pode ser o banco")
             output.write_text(render_dashboard(store.status()), encoding="utf-8")
             _print({"dashboard": str(output)})
+        elif args.command == "backup":
+            dest = store.backup_to(args.output)
+            # Contagens do snapshot gravado, nao do banco vivo: escrita
+            # concorrente entre o backup e o status fazia o relatorio
+            # descrever um estado que o destino nao contem (sonda
+            # backup-concorrencia 2026-12-31). Abrir o destino tambem
+            # valida a copia como restauracao.
+            restored = Store(dest)
+            try:
+                status = restored.status()
+            finally:
+                restored.close()
+            _print({"backup": str(dest), "sha256": sha256_file(dest),
+                    "tasks_by_status": status["tasks_by_status"],
+                    "approvals_by_status": status["approvals_by_status"],
+                    "task_completeness": status["task_completeness"]})
         elif args.command == "approvals":
             _print([{**a.__dict__, "status": a.status.value}
                     for a in store.list_approvals()])

@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import secrets
 import sqlite3
+import stat
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -383,6 +388,78 @@ CREATE TABLE IF NOT EXISTS reports (
 """
 
 
+# Backup/restauracao (sonda export-backup 2026-12-31): nao havia
+# export/backup/restore; a copia ingenua so do fabrica.db perdia o que
+# estava so no -wal, e reabrir uma copia parcial/estrangeira/corrompida
+# recriava tabelas vazias em silencio (dependencia sumia e a tarefa
+# dependente executava), aceitava trigger que forjava result, schema
+# futuro/desconhecido e orfaos que executavam. A abertura agora valida
+# ANTES de mutar (integridade, objetos/colunas/tipos/PK conhecidos,
+# versao) e depois de migrar (FK/orfaos, indices unicos); backup usa a
+# API sqlite3 (snapshot consistente com WAL) p/ destino novo 0600.
+# Banco antigo legitimo (colunas migraveis ausentes, user_version=0)
+# segue migrando; parcial COM dados e recusado, nao completado vazio.
+# Coerencia != autenticidade: complete forjado coerente segue limite.
+SCHEMA_VERSION = 1
+APPLICATION_ID = 0x4C554D45  # "LUME"
+_EXPECTED_COLUMNS = {
+    "projects": (("id", "TEXT", 1), ("name", "TEXT", 0),
+                 ("repository", "TEXT", 0), ("authorized_branch", "TEXT", 0),
+                 ("local_path", "TEXT", 0), ("test_command", "TEXT", 0),
+                 ("build_command", "TEXT", 0)),
+    "agents": (("id", "TEXT", 1), ("name", "TEXT", 0),
+               ("responsibility", "TEXT", 0), ("capabilities", "TEXT", 0)),
+    "tasks": (("id", "INTEGER", 1), ("project_id", "TEXT", 0),
+              ("agent_id", "TEXT", 0), ("title", "TEXT", 0),
+              ("kind", "TEXT", 0), ("status", "TEXT", 0),
+              ("attempts", "INTEGER", 0), ("max_attempts", "INTEGER", 0),
+              ("payload", "TEXT", 0), ("result", "TEXT", 0),
+              ("error", "TEXT", 0), ("idempotency_key", "TEXT", 0),
+              ("created_at", "TEXT", 0), ("updated_at", "TEXT", 0),
+              ("started_at", "TEXT", 0), ("next_attempt_at", "TEXT", 0)),
+    "task_dependencies": (("task_id", "INTEGER", 1),
+                          ("depends_on", "INTEGER", 2)),
+    "events": (("id", "INTEGER", 1), ("task_id", "INTEGER", 0),
+               ("level", "TEXT", 0), ("message", "TEXT", 0),
+               ("created_at", "TEXT", 0)),
+    "approvals": (("id", "INTEGER", 1), ("task_id", "INTEGER", 0),
+                  ("action", "TEXT", 0), ("status", "TEXT", 0),
+                  ("payload_hash", "TEXT", 0), ("decided_by", "TEXT", 0),
+                  ("reason", "TEXT", 0), ("retry_count", "INTEGER", 0),
+                  ("created_at", "TEXT", 0), ("decided_at", "TEXT", 0),
+                  ("expires_at", "TEXT", 0)),
+    "reports": (("id", "INTEGER", 1), ("project_id", "TEXT", 0),
+                ("title", "TEXT", 0), ("body", "TEXT", 0),
+                ("created_at", "TEXT", 0), ("idempotency_key", "TEXT", 0)),
+}
+_MIGRATABLE_COLUMNS = {
+    "tasks": {"next_attempt_at"},
+    "approvals": {"payload_hash", "decided_by", "reason", "retry_count",
+                  "expires_at"},
+    "reports": {"idempotency_key"},
+}
+_ALLOWED_INDEXES = {"reports_idempotency_key",
+                    "fabrica_tasks_idempotency_key",
+                    "fabrica_reports_idempotency_key"}
+# Tolerancia de rollback (sonda tolerancia-geracao-lote7 2026-12-31):
+# o lote 8 (etapa 16) adiciona tasks.claim_generation; sem tolerancia,
+# voltar o codigo ao lote 7 com o banco ja migrado recusa a abertura
+# (coluna desconhecida) e o banco fica inacessivel ate roll-forward ou
+# resgate manual. A coluna e conhecida-mas-ignorada SOMENTE na
+# definicao exata que o lote 8 cria (INTEGER NOT NULL DEFAULT 0, ultima
+# coluna de tasks, nao PK/gerada/oculta, sem UNIQUE/indice/FK/CHECK
+# sobre ela; trigger/view ja sao recusados como objeto desconhecido).
+# Qualquer divergencia recusa fail-closed antes de mutar, como coluna
+# desconhecida qualquer; claim_generation em outra tabela tambem. O
+# codigo do lote 7 nunca le nem escreve a coluna: valores gravados
+# pelo lote 8 sao preservados, tarefa nova nasce com o DEFAULT 0 e o
+# claim antigo NAO incrementa a geracao (perda semantica do periodo de
+# rollback: o fencing so volta a avancar no roll-forward). A
+# tolerancia so ajuda se adotada junto do lote 7, antes de o lote 8
+# migrar o banco; banco ja recusado exige atualizar o codigo.
+_TOLERATED_FUTURE_COLUMNS = {"tasks": {"claim_generation"}}
+
+
 class ApprovalUnavailableError(ValueError):
     """Aprovacao nao consumivel: ja consumida/decidida ou expirada.
 
@@ -403,49 +480,712 @@ class TaskOwnershipLostError(ValueError):
     """
 
 
-class Store:
-    """SQLite technical memory: queue, dependencies, recovery and audit log."""
+# Contencao (residual do relatorio 0157, sonda backup-residuais
+# 2026-12-31): busy_timeout padrao de 10 s serializa migracao/claim
+# concorrentes, mas contencao alem disso vazava OperationalError cru
+# ("database is locked"), sem tipo proprio nem orientacao. O limite
+# segue 10 s por padrao (documentado, nao infinito: travar para sempre
+# esconderia worker morto segurando a trava) e e injetavel por Store
+# p/ teste/operacao; esgotado, vira StoreBusyError.
+BUSY_TIMEOUT_MS = 10_000
+BUSY_TIMEOUT_MAX_MS = 600_000
+# Temporario de backup orfao (crash/kill no meio: o finally nao roda):
+# nome marcado com o pid dono; limpeza oportunista no proximo
+# backup_to no mesmo diretorio so recolhe marcado com pid morto E
+# mtime velho, ou legado sem marca bem mais velho. Temporario de
+# execucao viva (pid vivo, inclusive o proprio) nunca e apagado,
+# mesmo com mtime envelhecido (sonda: glob ingenuo matava o backup).
+BACKUP_TMP_ORPHAN_MIN_AGE_SECONDS = 3600
+BACKUP_TMP_LEGACY_MIN_AGE_SECONDS = 24 * 3600
+_BACKUP_TMP_RE = re.compile(
+    r"^\.fabrica-backup-(?:(?P<pid>[0-9]{1,10})-)?(?P<token>[0-9a-f]{16})"
+    r"\.tmp(?P<sidecar>-wal|-shm|-journal)?$")
 
-    def __init__(self, path: str | Path):
+
+class StoreBusyError(sqlite3.OperationalError):
+    """Trava do banco segurada alem do busy_timeout (padrao 10 s).
+
+    Subclasse de OperationalError p/ compatibilidade (CLI ja trata
+    sqlite3.Error com rc=2; orquestrador nao confunde com ValueError
+    de dado recusado). Transitorio: a operacao nao foi commitada por
+    esta chamada; tentar de novo depois que a outra terminar. A
+    mensagem nao ecoa caminho nem dado gravado.
+    """
+
+
+class StoreThreadError(sqlite3.ProgrammingError):
+    """Store usado fora da thread/processo que o criou.
+
+    Contrato explicito: um Store por thread/processo, fechado na
+    thread dona, nunca compartilhado nem usado apos fork (crie outro
+    no filho/worker). Subclasse de ProgrammingError p/ compatibilidade
+    com quem ja capturava o erro cru do sqlite3, mas com mensagem
+    clara e falha antes de tocar o banco (nada gravado).
+    """
+
+
+def _is_locked(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF in (5, 6):  # BUSY/LOCKED
+        return True
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _busy_error(busy_timeout_ms: int) -> StoreBusyError:
+    return StoreBusyError(
+        "banco ocupado: outra conexao segurou a trava alem de "
+        f"busy_timeout={busy_timeout_ms} ms; operacao nao commitada "
+        "por esta chamada - tente de novo depois que a outra "
+        "operacao terminar (um Store por thread/processo)")
+
+
+class _StoreCursor(sqlite3.Cursor):
+    """Cursor que aplica o contrato do Store (dono + busy tipado),
+    inclusive no fetch, onde SELECT sob trava exclusiva pode falhar."""
+
+    def _guarded(self, fn, *args, **kwargs):
+        connection = self.connection
+        connection._check_owner()
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            connection._raise_busy(exc)
+
+    def execute(self, sql, parameters=(), /):
+        return self._guarded(super().execute, sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters, /):
+        return self._guarded(super().executemany, sql, seq_of_parameters)
+
+    def executescript(self, sql_script, /):
+        return self._guarded(super().executescript, sql_script)
+
+    def fetchone(self):
+        return self._guarded(super().fetchone)
+
+    def fetchmany(self, size=None):
+        if size is None:
+            return self._guarded(super().fetchmany)
+        return self._guarded(super().fetchmany, size)
+
+    def fetchall(self):
+        return self._guarded(super().fetchall)
+
+    def __next__(self):
+        return self._guarded(super().__next__)
+
+
+class _StoreConnection(sqlite3.Connection):
+    """Conexao do Store: dona e a thread/processo que a criou.
+
+    check_same_thread=False no connect p/ a checagem ser nossa e
+    falhar com StoreThreadError claro antes de qualquer SQL, em vez
+    do ProgrammingError cru do sqlite3 (sonda backup-residuais).
+    Dono comparado por identidade do objeto Thread (ident reutilizado
+    apos a dona morrer nao libera o Store) e por pid (fork nao herda
+    o Store). Toda operacao tambem traduz trava esgotada p/
+    StoreBusyError. Acesso direto a store.db segue o mesmo contrato.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._owner_thread = threading.current_thread()
+        self._owner_pid = os.getpid()
+        self.busy_timeout_ms = BUSY_TIMEOUT_MS
+
+    def _check_owner(self) -> None:
+        if os.getpid() != self._owner_pid or \
+                threading.current_thread() is not self._owner_thread:
+            raise StoreThreadError(
+                "Store pertence a outra thread/processo: crie um Store "
+                "por thread/processo e feche-o na thread que o criou "
+                "(conexao SQLite nao e compartilhavel)")
+
+    def _raise_busy(self, exc: sqlite3.OperationalError):
+        if _is_locked(exc):
+            raise _busy_error(self.busy_timeout_ms) from exc
+        raise exc
+
+    def _guarded(self, fn, *args, **kwargs):
+        self._check_owner()
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            self._raise_busy(exc)
+
+    @property
+    def in_transaction(self) -> bool:
+        self._check_owner()
+        return super().in_transaction
+
+    def cursor(self, factory=None):
+        self._check_owner()
+        return super().cursor(factory or _StoreCursor)
+
+    def execute(self, sql, parameters=(), /):
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters, /):
+        return self.cursor().executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script, /):
+        return self.cursor().executescript(sql_script)
+
+    def commit(self):
+        return self._guarded(super().commit)
+
+    def rollback(self):
+        return self._guarded(super().rollback)
+
+    def backup(self, target, **kwargs):
+        return self._guarded(super().backup, target, **kwargs)
+
+    def close(self):
+        self._check_owner()
+        return super().close()
+
+    def __enter__(self):
+        self._check_owner()
+        return super().__enter__()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self._guarded(
+            super().__exit__, exc_type, exc_value, traceback)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return True  # marca invalida: conservador, nao apaga
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # PermissionError etc.: existe ou nao da p/ saber
+    return True
+
+
+def _cleanup_orphan_backup_tmps(directory: Path, *,
+                                now: float | None = None) -> int:
+    """Recolhe temporarios de backup orfaos; devolve quantos removeu.
+
+    Criterio (todos, por grupo principal+sidecars -wal/-shm/-journal):
+    nome exato .fabrica-backup-[pid-]<token>.tmp, arquivo regular via
+    lstat (symlink/diretorio nunca tocado), e idade minima do mtime:
+    marcado exige pid dono morto (nunca o proprio, nunca vivo) e
+    >=1 h; legado sem pid exige >=24 h. mtime no futuro nao recolhe.
+    Best-effort: erro de leitura/remocao ignora o item e nunca falha
+    o backup que chamou. Limites: pid e do mesmo host (diretorio
+    compartilhado entre maquinas pode proteger orfao alheio ou, se o
+    pid coincidir com processo morto local e passar da idade,
+    recolher temporario de outra maquina); entre lstat e unlink o
+    nome imprevisivel (token 64 bits) e a guarda contra troca.
+    """
+    now = time.time() if now is None else now
+    try:
+        entries = list(Path(directory).iterdir())
+    except OSError:
+        return 0
+    groups: dict[tuple[str | None, str], list[tuple[Path, bool]]] = {}
+    for entry in entries:
+        match = _BACKUP_TMP_RE.match(entry.name)
+        if match:
+            groups.setdefault(
+                (match.group("pid"), match.group("token")), []).append(
+                    (entry, match.group("sidecar") is None))
+    removed = 0
+    for (pid_text, _token), items in groups.items():
+        if pid_text is not None:
+            pid = int(pid_text)
+            if pid == os.getpid() or _pid_alive(pid):
+                continue
+            min_age = BACKUP_TMP_ORPHAN_MIN_AGE_SECONDS
+        else:
+            min_age = BACKUP_TMP_LEGACY_MIN_AGE_SECONDS
+        # Idade vale p/ todo o grupo: sidecar jovem = atividade
+        # recente, nao recolhe nada do grupo.
+        stats = []
+        for path, _is_main in items:
+            try:
+                info = path.lstat()
+            except OSError:
+                stats = None
+                break
+            if not stat.S_ISREG(info.st_mode) \
+                    or now - info.st_mtime < min_age:
+                stats = None
+                break
+            stats.append(path)
+        if not stats:
+            continue
+        for path in stats:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+class Store:
+    """SQLite technical memory: queue, dependencies, recovery and audit log.
+
+    Contrato de concorrencia: um Store por thread/processo (criado,
+    usado e fechado na mesma thread; apos fork, crie outro), varios
+    Stores/processos no mesmo banco serializam pela trava do SQLite
+    com busy_timeout padrao de 10 s (BUSY_TIMEOUT_MS, injetavel);
+    contencao alem disso levanta StoreBusyError p/ retry do chamador,
+    e uso de outra thread levanta StoreThreadError antes de gravar.
+    """
+
+    def __init__(self, path: str | Path, *,
+                 busy_timeout_ms: int = BUSY_TIMEOUT_MS):
+        if isinstance(busy_timeout_ms, bool) \
+                or not isinstance(busy_timeout_ms, int) \
+                or not 0 <= busy_timeout_ms <= BUSY_TIMEOUT_MAX_MS:
+            raise ValueError(
+                "busy_timeout_ms deve ser inteiro entre 0 e "
+                f"{BUSY_TIMEOUT_MAX_MS}")
+        self.busy_timeout_ms = busy_timeout_ms
         self.path = Path(path)
+        if self.path.is_symlink():
+            # Alvo oculto nao e restauracao valida (mesma guarda do
+            # dashboard --output): aponte p/ o arquivo real do backup.
+            raise ValueError(
+                "banco não pode ser symlink; use o caminho real do arquivo")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # timeout/busy_timeout: claim concorrente espera a trava em vez de
-        # falhar com "database is locked" ou reivindicar a mesma tarefa.
-        self.db = sqlite3.connect(self.path, timeout=10.0)
+        # falhar com "database is locked" ou reivindicar a mesma tarefa;
+        # esgotado o limite, _StoreConnection traduz p/ StoreBusyError.
+        self.db = sqlite3.connect(
+            self.path, timeout=busy_timeout_ms / 1000,
+            check_same_thread=False, factory=_StoreConnection)
+        self.db.busy_timeout_ms = busy_timeout_ms
         try:
             self._init_schema()
         except BaseException:
             self.db.close()  # nao vazar conexao de banco invalido
             raise
 
+    def _validate_existing(self) -> tuple[int, int]:
+        """Recusa copia parcial/estrangeira/corrompida antes de mutar.
+
+        Devolve (user_version, application_id) p/ carimbo pos-migracao.
+        Nomes de objetos/colunas gravados nunca sao ecoados (podem ser
+        texto colado); so nomes do schema esperado aparecem no erro.
+        """
+        objects = self.db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master").fetchall()
+        for obj_type, name, tbl_name, sql in objects:
+            if obj_type == "table" and name in (
+                    *_EXPECTED_COLUMNS, "sqlite_sequence"):
+                continue
+            if obj_type == "index" and tbl_name in _EXPECTED_COLUMNS \
+                    and (sql is None or name in _ALLOWED_INDEXES):
+                continue
+            raise sqlite3.DatabaseError(
+                "banco com objeto de schema desconhecido "
+                f"({obj_type}); restauração recusada, nada foi alterado")
+        user_version = self.db.execute(
+            "PRAGMA user_version").fetchone()[0]
+        application_id = self.db.execute(
+            "PRAGMA application_id").fetchone()[0]
+        if not 0 <= user_version <= SCHEMA_VERSION:
+            raise sqlite3.DatabaseError(
+                f"versão de schema desconhecida ({user_version}); "
+                "banco de versão futura não é rebaixado em silêncio")
+        if application_id not in (0, APPLICATION_ID):
+            raise sqlite3.DatabaseError(
+                "application_id de outro aplicativo; "
+                "restauração recusada, nada foi alterado")
+        verdict = [tuple(r) for r in self.db.execute(
+            "PRAGMA integrity_check(10)")]
+        if verdict != [("ok",)]:
+            raise sqlite3.DatabaseError(
+                "banco corrompido (integrity_check reprovou); "
+                "restauração recusada, nada foi alterado")
+        present = {name for obj_type, name, _, _ in objects
+                   if obj_type == "table" and name in _EXPECTED_COLUMNS}
+        for table in sorted(present):
+            expected = _EXPECTED_COLUMNS[table]
+            migratable = _MIGRATABLE_COLUMNS.get(table, set())
+            rows = self.db.execute(
+                "SELECT name,type,pk,\"notnull\",dflt_value "
+                "FROM pragma_table_info(?)", (table,)).fetchall()
+            actual = [(r[0], (r[1] or "").upper(), r[2]) for r in rows]
+            names = [name for name, _, _ in actual]
+            tolerated = _TOLERATED_FUTURE_COLUMNS.get(table, set())
+            if len(set(names)) != len(names) or any(
+                    name not in {e[0] for e in expected} | tolerated
+                    for name in names) \
+                    or {e[0] for e in expected} - set(names) - migratable:
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com colunas desconhecidas ou "
+                    "faltantes não migáveis; restauração recusada")
+            by_name = {name: (typ, pk) for name, typ, pk in actual}
+            if any(by_name[name] != (typ, pk)
+                   for name, typ, pk in expected if name in by_name):
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com tipo/PK divergente do schema; "
+                    "restauração recusada")
+            # Coluna futura tolerada: definicao exata conferida a
+            # parte (notnull/default/gerada/indice/FK/CHECK), sem
+            # afrouxar nenhuma outra recusa. table_info esconde
+            # coluna gerada, logo a presenca vem de table_xinfo.
+            if table in _TOLERATED_FUTURE_COLUMNS or "claim_generation" in {
+                    r[0] for r in self.db.execute(
+                        "SELECT name FROM pragma_table_xinfo(?)",
+                        (table,))}:
+                self._validate_tolerated_future_column(
+                    table, rows, objects)
+            # Ordem das nao-migraveis e contrato (INSERT posicional em
+            # projects/agents/task_dependencies); migraveis podem vir
+            # na posicao nova ou anexadas pela migracao antiga. A
+            # coluna futura tolerada fica fora da ordem esperada (a
+            # posicao dela, ultima, e conferida na validacao acima).
+            effective = [n for n in names if n not in tolerated]
+            if [n for n in effective if n not in migratable] != [
+                    e[0] for e in expected if e[0] not in migratable] \
+                    or [n for n in effective if n in migratable] != [
+                        e[0] for e in expected
+                        if e[0] in migratable and e[0] in by_name]:
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com ordem de colunas divergente; "
+                    "restauração recusada")
+        missing = sorted(set(_EXPECTED_COLUMNS) - present)
+        if missing and any(
+                self.db.execute(
+                    f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in sorted(present)):
+            # Parcial com dados: recriar a tabela que falta vazia
+            # apagava dependencias/aprovacoes/relatorios em silencio.
+            # Banco antigo legitimo vazio (fixture de migracao) segue.
+            raise sqlite3.DatabaseError(
+                "restauração parcial: faltam tabelas "
+                f"({', '.join(missing)}) com dados nas demais; "
+                "recusada em vez de recriar vazia")
+        return user_version, application_id
+
+    def _validate_tolerated_future_column(self, table, rows, objects):
+        """Definicao exata de tasks.claim_generation; divergencia recusa.
+
+        rows e o pragma_table_info da tabela (nome, tipo, pk, notnull,
+        default). table_info esconde coluna gerada/oculta, logo a
+        presenca e o hidden vem de table_xinfo; UNIQUE/indice (inclusive
+        autoindex de UNIQUE inline, sem sql) e FK sobre a coluna nao
+        aparecem na definicao e sao conferidos a parte, nos dois
+        sentidos. CHECK e detectado de forma conservadora no sql da
+        tabela: o DDL legitimo do lote 8 nao tem CHECK, e CHECK de
+        outra coluna junto da coluna futura tambem recusa
+        (fail-closed). So o dflt_value exato "0" que o lote 8 grava e
+        tolerado: 00, +0 e 0.0 recusam; DEFAULT (0) e normalizado pelo
+        proprio SQLite para "0" e e indistinguivel do legitimo.
+        Os valores gravados nao sao inspecionados (este codigo nao le
+        a coluna; quem le e o lote 8 no roll-forward).
+        """
+        def refuse():
+            raise sqlite3.DatabaseError(
+                f"tabela {table} com claim_generation divergente da "
+                "definição tolerada; restauração recusada")
+
+        xinfo = {r[0]: r[1] for r in self.db.execute(
+            "SELECT name,hidden FROM pragma_table_xinfo(?)", (table,))}
+        if "claim_generation" not in xinfo:
+            return
+        if table != "tasks":
+            refuse()
+        info = {r[0]: r for r in rows}
+        row = info.get("claim_generation")
+        # next_attempt_at ausente com claim_generation presente nao e
+        # banco do lote 8 (ele adiciona next_attempt_at antes da
+        # geracao); aceitar faria a migracao anexar next_attempt_at
+        # depois da geracao e a proxima abertura recusaria a posicao.
+        if xinfo["claim_generation"] != 0 or row is None \
+                or "next_attempt_at" not in info \
+                or (row[1] or "").upper() != "INTEGER" or row[2] != 0 \
+                or row[3] != 1 or row[4] != "0" \
+                or rows[-1][0] != "claim_generation":
+            refuse()
+        sql = next((s for obj_type, name, _, s in objects
+                    if obj_type == "table" and name == table), "") or ""
+        if re.search(r"\bcheck\b", sql, re.IGNORECASE):
+            refuse()
+        for (index_name,) in self.db.execute(
+                "SELECT name FROM pragma_index_list(?)", (table,)):
+            columns = [r[0] for r in self.db.execute(
+                "SELECT name FROM pragma_index_xinfo(?)", (index_name,))]
+            index_sql = next((s for obj_type, name, _, s in objects
+                              if obj_type == "index"
+                              and name == index_name), None)
+            if "claim_generation" in columns or (
+                    index_sql and "claim_generation" in index_sql):
+                refuse()
+        present = {name for obj_type, name, _, _ in objects
+                   if obj_type == "table"}
+        for other in sorted(set(_EXPECTED_COLUMNS) & present):
+            for fk in self.db.execute(
+                    "SELECT \"table\",\"from\",\"to\" "
+                    "FROM pragma_foreign_key_list(?)", (other,)):
+                if (other == table and fk[1] == "claim_generation") \
+                        or (fk[0] == table
+                            and fk[2] == "claim_generation"):
+                    refuse()
+
+    def _validate_restored(self, create_indexes: bool = True) -> bool:
+        """FK/orfaos e indices unicos; devolve se os indices existem.
+
+        create_indexes=False e o modo leitura do snapshot de banco
+        atual: indice ausente nao e criado ali, so sinaliza que a
+        abertura precisa do caminho de migracao sob trava.
+        """
+        indexes_ok = True
+        for table in ("tasks", "reports"):
+            has_unique = False
+            for row in self.db.execute(
+                    "SELECT name,\"unique\",partial FROM "
+                    "pragma_index_list(?)", (table,)):
+                if row[1] and not row[2] and [r[0] for r in self.db.execute(
+                        "SELECT name FROM pragma_index_info(?)",
+                        (row[0],))] == ["idempotency_key"]:
+                    has_unique = True
+            if not has_unique:
+                indexes_ok = False
+                if not create_indexes:
+                    continue
+                try:
+                    self.db.execute(
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                        f"fabrica_{table}_idempotency_key "
+                        f"ON {table}(idempotency_key)")
+                except sqlite3.IntegrityError as exc:
+                    raise sqlite3.DatabaseError(
+                        f"{table} com idempotency_key duplicada sem "
+                        "índice único; restauração recusada") from exc
+        violations = {r[0] for r in self.db.execute(
+            "PRAGMA foreign_key_check")} & set(_EXPECTED_COLUMNS)
+        orphans = []
+        for label, query in (
+                ("approvals->tasks",
+                 "SELECT COUNT(*) FROM approvals a LEFT JOIN tasks t "
+                 "ON t.id=a.task_id WHERE t.id IS NULL"),
+                ("reports->projects",
+                 "SELECT COUNT(*) FROM reports r LEFT JOIN projects p "
+                 "ON p.id=r.project_id WHERE p.id IS NULL"),
+                ("events->tasks",
+                 "SELECT COUNT(*) FROM events e LEFT JOIN tasks t "
+                 "ON t.id=e.task_id WHERE e.task_id IS NOT NULL "
+                 "AND t.id IS NULL")):
+            if self.db.execute(query).fetchone()[0]:
+                orphans.append(label)
+        if violations or orphans:
+            raise sqlite3.DatabaseError(
+                "banco com referências órfãs "
+                f"({', '.join(sorted(violations) + orphans)}); "
+                "restauração recusada")
+        return indexes_ok
+
+    def _agents_seeded(self) -> bool:
+        desired = [(a.id, a.name, a.responsibility,
+                    json.dumps(a.capabilities)) for a in AGENTS]
+        existing = {r[0]: tuple(r) for r in self.db.execute(
+            "SELECT id,name,responsibility,capabilities FROM agents")}
+        return all(existing.get(row[0]) == row for row in desired)
+
     def _init_schema(self) -> None:
+        # Concorrencia (sonda backup-concorrencia 2026-12-31): validar
+        # e migrar em comandos soltos abria janela p/ outro processo
+        # inserir trigger/orfao entre a validacao e o carimbo (banco
+        # antigo abria carimbado com o intruso) e duas aberturas de
+        # banco antigo colidiam (database is locked). Banco atual e
+        # validado num snapshot de leitura unico, sem trava de escrita
+        # (abre sob tx longa de outro processo, estado coerente);
+        # qualquer escrita necessaria vai p/ migracao sob
+        # BEGIN IMMEDIATE com revalidacao dentro da trava e rollback
+        # total na recusa. Snapshot coerente != autenticidade: escrita
+        # posterior a abertura segue fora do alcance da validacao.
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA busy_timeout=10000")
+        self.db.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+        if self._open_current_snapshot():
+            return
+        self._migrate_under_lock()
+
+    def _open_current_snapshot(self) -> bool:
+        """True se o banco ja esta atual e valido, sem escrever nada."""
+        self.db.execute("BEGIN")
+        try:
+            user_version, application_id = self._validate_existing()
+            tables = {r[0] for r in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            current = user_version == SCHEMA_VERSION \
+                and application_id == APPLICATION_ID \
+                and set(_EXPECTED_COLUMNS) <= tables
+            if current:
+                for table, migratable in _MIGRATABLE_COLUMNS.items():
+                    columns = {r[1] for r in self.db.execute(
+                        f"PRAGMA table_info({table})")}
+                    if migratable - columns:
+                        current = False
+                        break
+            if current and not self._validate_restored(
+                    create_indexes=False):
+                current = False
+            if current and not self._agents_seeded():
+                current = False
+            if current and self.db.execute(
+                    "PRAGMA journal_mode").fetchone()[0] != "wal":
+                current = False
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        # COMMIT encerra o snapshot de leitura; nada foi escrito.
+        self.db.execute("COMMIT" if current else "ROLLBACK")
+        return current
+
+    def _migrate_under_lock(self) -> None:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            user_version, application_id = self._validate_existing()
+            # executescript commitaria a transacao implicito e soltaria
+            # a trava no meio da migracao: executar comando a comando.
+            statement = ""
+            for line in SCHEMA.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    self.db.execute(statement)
+                    statement = ""
+            # Migração de bancos antigos (sem next_attempt_at).
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
+            if "next_attempt_at" not in columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT")
+            # Migração approvals (bancos Fase 1 sem colunas de decisão).
+            acols = {r[1] for r in self.db.execute("PRAGMA table_info(approvals)")}
+            for name, ddl in {"payload_hash":"TEXT NOT NULL DEFAULT ''",
+                              "decided_by":"TEXT NOT NULL DEFAULT ''",
+                              "reason":"TEXT NOT NULL DEFAULT ''",
+                              "retry_count":"INTEGER NOT NULL DEFAULT 0",
+                              "expires_at":"TEXT"}.items():
+                if name not in acols:
+                    self.db.execute(f"ALTER TABLE approvals ADD COLUMN {name} {ddl}")
+            # Migração reports (bancos sem chave idempotente do relatório).
+            rcols = {r[1] for r in self.db.execute("PRAGMA table_info(reports)")}
+            if "idempotency_key" not in rcols:
+                self.db.execute(
+                    "ALTER TABLE reports ADD COLUMN idempotency_key TEXT")
+                self.db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS reports_idempotency_key "
+                    "ON reports(idempotency_key)")
+            self.seed_agents()
+            self._validate_restored()
+            if user_version == 0:
+                self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if application_id == 0:
+                self.db.execute(f"PRAGMA application_id={APPLICATION_ID}")
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+        # journal_mode nao muda dentro de transacao; apos o commit, se
+        # outro processo impedir a troca, a proxima abertura tenta de
+        # novo pelo caminho de migracao (banco segue valido).
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(SCHEMA)
-        # Migração de bancos antigos (sem next_attempt_at).
-        columns = {r[1] for r in self.db.execute("PRAGMA table_info(tasks)")}
-        if "next_attempt_at" not in columns:
-            self.db.execute("ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT")
-        # Migração approvals (bancos Fase 1 sem colunas de decisão).
-        acols = {r[1] for r in self.db.execute("PRAGMA table_info(approvals)")}
-        for name, ddl in {"payload_hash":"TEXT NOT NULL DEFAULT ''",
-                          "decided_by":"TEXT NOT NULL DEFAULT ''",
-                          "reason":"TEXT NOT NULL DEFAULT ''",
-                          "retry_count":"INTEGER NOT NULL DEFAULT 0",
-                          "expires_at":"TEXT"}.items():
-            if name not in acols:
-                self.db.execute(f"ALTER TABLE approvals ADD COLUMN {name} {ddl}")
-        # Migração reports (bancos sem chave idempotente do relatório).
-        rcols = {r[1] for r in self.db.execute("PRAGMA table_info(reports)")}
-        if "idempotency_key" not in rcols:
-            self.db.execute(
-                "ALTER TABLE reports ADD COLUMN idempotency_key TEXT")
-            self.db.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS reports_idempotency_key "
-                "ON reports(idempotency_key)")
-        self.seed_agents()
+
+    def backup_to(self, destination: str | Path) -> Path:
+        """Snapshot consistente (inclui WAL) p/ destino novo, modo 0600.
+
+        Copiar so o arquivo principal perde transacoes que vivem no
+        -wal; a API sqlite3 copia o estado commitado inteiro, com
+        complete/motivos/invalidos exatamente como gravados (backup
+        preserva evidencia, nao a limpa nem a autentica). Destino
+        existente/symlink/mesmo arquivo/sidecar e recusado sem tocar
+        em nada. O snapshot e gravado num temporario imprevisivel no
+        mesmo diretorio (O_EXCL 0600), verificado e fsyncado, e so
+        entao ligado ao destino por hardlink atomico sem sobrescrever
+        (exige hardlink no mesmo filesystem do destino; sem ele,
+        OSError e temporario removido, sem fallback parcial): destino
+        parcial nunca fica visivel no caminho final, troca do destino
+        por symlink durante a copia nao desvia a escrita p/ a vitima,
+        e dois backups p/ o mesmo destino tem um vencedor so. Falha
+        apaga so o temporario criado aqui; crash/kill no meio pode
+        deixar o temporario marcado com o pid
+        (.fabrica-backup-<pid>-<token>.tmp, banco completo ou parcial
+        conforme o ponto da queda - so o nome o distingue de backup
+        valido, nunca restaure dele sem validar), recolhido pela
+        limpeza oportunista de um backup_to futuro no mesmo diretorio
+        quando o pid estiver morto e o mtime passar de 1 h (legado
+        sem pid: 24 h); temporario de execucao viva nunca e apagado.
+        Restaurar = apontar --db p/ a copia; a abertura valida.
+        Snapshot consistente nao e autenticidade.
+        """
+        if not isinstance(destination, (str, Path)) \
+                or not str(destination).strip():
+            raise ValueError("backup: destino vazio")
+        dest = Path(destination)
+        if dest.name in ("", ".", "..") or dest.name.endswith(
+                ("-wal", "-shm", "-journal")):
+            raise ValueError("backup: nome de destino inválido")
+        if self.db.in_transaction:
+            raise ValueError(
+                "backup dentro de transação aberta recusado; "
+                "commite ou reverta antes")
+        if dest.is_symlink() or dest.exists():
+            raise ValueError(
+                "backup: destino já existe ou é symlink; "
+                "backup nunca sobrescreve")
+        if dest.resolve() == self.path.resolve():
+            raise ValueError("backup: destino é o próprio banco")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or dest.exists():
+            raise ValueError(
+                "backup: destino já existe ou é symlink; "
+                "backup nunca sobrescreve")
+        # Recolhe orfaos de crashes anteriores neste diretorio (so
+        # marcados/velhos, nunca de execucao viva; best-effort).
+        _cleanup_orphan_backup_tmps(dest.parent)
+        tmp = dest.parent / (f".fabrica-backup-{os.getpid()}-"
+                             f"{secrets.token_hex(8)}.tmp")
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.close(fd)
+            backup_db = sqlite3.connect(
+                tmp, timeout=self.busy_timeout_ms / 1000)
+            try:
+                self.db.backup(backup_db)
+                verdict = [tuple(r) for r in backup_db.execute(
+                    "PRAGMA integrity_check(10)")]
+                version = backup_db.execute(
+                    "PRAGMA user_version").fetchone()[0]
+                if verdict != [("ok",)] or version != SCHEMA_VERSION:
+                    raise sqlite3.DatabaseError(
+                        "backup gerado não passou na verificação "
+                        "(integridade/versão); destino removido")
+            except StoreBusyError:
+                raise
+            except sqlite3.OperationalError as exc:
+                if _is_locked(exc):
+                    raise _busy_error(self.busy_timeout_ms) from exc
+                raise
+            finally:
+                backup_db.close()
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                dest.hardlink_to(tmp)
+            except FileExistsError as exc:
+                raise ValueError(
+                    "backup: destino já existe ou é symlink; "
+                    "backup nunca sobrescreve") from exc
+        finally:
+            # So o temporario criado aqui; apos o hardlink, remover o
+            # nome temporario mantem o destino completo (mesmo inode).
+            tmp.unlink(missing_ok=True)
+        return dest
 
     def close(self) -> None:
         self.db.close()
@@ -456,12 +1196,10 @@ class Store:
         # de outro worker falhava em seed_agents apos o busy_timeout
         # (sonda workers 2026-12-30 j). Agentes extras sao preservados,
         # como no INSERT OR REPLACE anterior.
+        if self._agents_seeded():
+            return
         desired = [(a.id, a.name, a.responsibility,
                     json.dumps(a.capabilities)) for a in AGENTS]
-        existing = {r[0]: tuple(r) for r in self.db.execute(
-            "SELECT id,name,responsibility,capabilities FROM agents")}
-        if all(existing.get(row[0]) == row for row in desired):
-            return
         own_tx = not self.db.in_transaction
         if own_tx:
             self.db.execute("BEGIN IMMEDIATE")

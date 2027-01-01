@@ -220,8 +220,15 @@ class ContratoEntradaExecutorTest(unittest.TestCase):
                         and node.func.attr == "execute"):
                     continue
                 receiver = ast.unparse(node.func.value)
-                if name == "store.py" and receiver == "self.db":
-                    continue  # SQLite, não executor
+                if name == "store.py" and receiver in (
+                        "self.db", "backup_db"):
+                    continue  # SQLite (banco e snapshot), não executor
+                if name == "store.py" and receiver == "self.cursor()" \
+                        and _enclosing_function(tree, node) == "execute":
+                    # _StoreConnection.execute delegando ao cursor
+                    # SQLite guardado (dono/busy), nao executor;
+                    # revisado na sonda backup-residuais 2026-12-31.
+                    continue
                 if name == "executors.py" and (
                         receiver == "super()"
                         or _enclosing_function(tree, node) == "run_gated"):
@@ -290,9 +297,17 @@ class ContratoEntradaExecutorTest(unittest.TestCase):
                         and node.attr in FORBIDDEN_ATTRS):
                     continue
                 receiver = ast.unparse(node.value)
-                if name == "store.py" and receiver == "self.db" \
+                if name == "store.py" and receiver in (
+                        "self.db", "backup_db") \
                         and node.attr == "execute":
-                    continue  # SQLite, não executor
+                    continue  # SQLite (banco e snapshot), não executor
+                if name == "store.py" and node.attr == "execute" and (
+                        receiver in ("super()", "self.cursor()")) \
+                        and _enclosing_function(tree, node) == "execute":
+                    # Delegacao das subclasses SQLite do Store
+                    # (_StoreCursor/_StoreConnection.execute) a
+                    # superclasse/cursor; revisado 2026-12-31.
+                    continue
                 if name == "executors.py" and node.attr == "execute" and (
                         receiver == "super()"
                         or _enclosing_function(tree, node) == "run_gated"):
