@@ -193,11 +193,12 @@ class StoreFixesTest(unittest.TestCase):
         self.assertEqual(self.store.get_project(PROJECT.id).repository,
                          PROJECT.repository)  # original intacto
 
+    # Fixture legada com FK presente (sonda ddl-residual 2026-12-31).
     def test_old_db_without_next_attempt_at_is_migrated(self):
         old_db = Path(self.tmp.name) / "antigo.db"
         conn = sqlite3.connect(old_db)
         conn.execute("""CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT,
-          project_id TEXT NOT NULL, agent_id TEXT NOT NULL, title TEXT NOT NULL,
+          project_id TEXT NOT NULL REFERENCES projects(id), agent_id TEXT NOT NULL REFERENCES agents(id), title TEXT NOT NULL,
           kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
           attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
           payload TEXT NOT NULL DEFAULT '{}', result TEXT NOT NULL DEFAULT '{}',

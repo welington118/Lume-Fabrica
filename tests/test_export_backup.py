@@ -219,6 +219,7 @@ class ExportBackupTest(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             Store(db)
 
+    # Fixture legada com FK presente (sonda ddl-residual 2026-12-31).
     def test_antigo_migra_preserva_e_carimba(self):
         db = self.root / "old.db"
         conn = sqlite3.connect(db)
@@ -232,7 +233,7 @@ class ExportBackupTest(unittest.TestCase):
           responsibility TEXT NOT NULL,
           capabilities TEXT NOT NULL DEFAULT '[]');
         CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          project_id TEXT NOT NULL,agent_id TEXT NOT NULL,
+          project_id TEXT NOT NULL REFERENCES projects(id),agent_id TEXT NOT NULL REFERENCES agents(id),
           title TEXT NOT NULL,kind TEXT NOT NULL,
           status TEXT NOT NULL DEFAULT 'pending',
           attempts INTEGER NOT NULL DEFAULT 0,
@@ -242,8 +243,8 @@ class ExportBackupTest(unittest.TestCase):
           error TEXT NOT NULL DEFAULT '',idempotency_key TEXT UNIQUE,
           created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
           started_at TEXT);
-        CREATE TABLE task_dependencies(task_id INTEGER NOT NULL,
-          depends_on INTEGER NOT NULL,PRIMARY KEY(task_id,depends_on));
+        CREATE TABLE task_dependencies(task_id INTEGER NOT NULL REFERENCES tasks(id),
+          depends_on INTEGER NOT NULL REFERENCES tasks(id),PRIMARY KEY(task_id,depends_on));
         CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,
           task_id INTEGER,level TEXT NOT NULL,message TEXT NOT NULL,
           created_at TEXT NOT NULL);

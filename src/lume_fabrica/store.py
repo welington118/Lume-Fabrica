@@ -439,9 +439,255 @@ _MIGRATABLE_COLUMNS = {
                   "expires_at"},
     "reports": {"idempotency_key"},
 }
-_ALLOWED_INDEXES = {"reports_idempotency_key",
-                    "fabrica_tasks_idempotency_key",
-                    "fabrica_reports_idempotency_key"}
+_ALLOWED_INDEXES = {"reports_idempotency_key": "reports",
+                    "fabrica_tasks_idempotency_key": "tasks",
+                    "fabrica_reports_idempotency_key": "reports"}
+# Definicao (notnull, dflt_value) de TODAS as colunas esperadas
+# quando presentes (sondas migracao-geracao e colunas-nao-migaveis
+# 2026-12-31): validar so nome/tipo/PK aceitava default venenoso em
+# coluna que a escrita omite (tasks.status='done'/attempts=-1/
+# result forjado, approvals.status='approved', decided_at
+# pre-preenchido) -- a linha nova nascia venenosa sem erro na
+# criacao, ou a escrita quebrava com IntegrityError cru quando o
+# default sumia. Default de coluna sempre explicita e latente e
+# remover NOT NULL enfraquece a definicao: divergencia recusa na
+# abertura, antes de mutar. Literal equivalente (parenteses, 00,
+# +0, 0.0) nao e adulteracao e e canonizado; expressao nao-literal
+# (CURRENT_TIMESTAMP, 1-1) nao casa com o esperado e recusa
+# fail-closed. NOT NULL explicito em PK e fortalecimento aceito;
+# em coluna comum, nullable->NOT NULL muda a escrita e recusa.
+_EXPECTED_DEFS = {
+    "projects": {"id": (0, None), "name": (1, None),
+                 "repository": (1, None),
+                 "authorized_branch": (1, None),
+                 "local_path": (1, "''"), "test_command": (1, "''"),
+                 "build_command": (1, "''")},
+    "agents": {"id": (0, None), "name": (1, None),
+               "responsibility": (1, None),
+               "capabilities": (1, "'[]'")},
+    "tasks": {"id": (0, None), "project_id": (1, None),
+              "agent_id": (1, None), "title": (1, None),
+              "kind": (1, None), "status": (1, "'pending'"),
+              "attempts": (1, "0"), "max_attempts": (1, "3"),
+              "payload": (1, "'{}'"), "result": (1, "'{}'"),
+              "error": (1, "''"), "idempotency_key": (0, None),
+              "created_at": (1, None), "updated_at": (1, None),
+              "started_at": (0, None), "next_attempt_at": (0, None),
+              "claim_generation": (1, "0")},
+    "task_dependencies": {"task_id": (1, None),
+                          "depends_on": (1, None)},
+    "events": {"id": (0, None), "task_id": (0, None),
+               "level": (1, None), "message": (1, None),
+               "created_at": (1, None)},
+    "approvals": {"id": (0, None), "task_id": (1, None),
+                  "action": (1, None), "status": (1, "'pending'"),
+                  "payload_hash": (1, "''"), "decided_by": (1, "''"),
+                  "reason": (1, "''"), "retry_count": (1, "0"),
+                  "created_at": (1, None), "decided_at": (0, None),
+                  "expires_at": (0, None)},
+    "reports": {"id": (0, None), "project_id": (1, None),
+                "title": (1, None), "body": (1, None),
+                "created_at": (1, None),
+                "idempotency_key": (0, None)},
+}
+
+# FK exatas por tabela (sonda ddl-residual 2026-12-31): so tasks e
+# task_dependencies declaram FK no schema; as demais tabelas nao tem
+# FK (orfaos de approvals/reports/events sao conferidos por join em
+# _validate_restored). FK ausente deixava tarefa orfa reivindicar e
+# aresta p/ dependencia fantasma ser ignorada; FK extra/destino ou
+# coluna errada/acao divergente mudava delete/update (CASCADE
+# apagava tarefa/aprovacao/aresta) ou quebrava a escrita com
+# IntegrityError cru. Conjunto exato, acoes NO ACTION; forma
+# equivalente (REFERENCES sem coluna = PK, FK de tabela) e aceita.
+_EXPECTED_FKS = {
+    "tasks": {(("project_id",), "projects", ("id",)),
+              (("agent_id",), "agents", ("id",))},
+    "task_dependencies": {(("task_id",), "tasks", ("id",)),
+                          (("depends_on",), "tasks", ("id",))},
+}
+
+
+def _ddl_without_literals(ddl: str) -> str:
+    """DDL sem literais/comentarios p/ procurar clausulas.
+
+    Texto entre aspas simples e comentario nao sao clausula (default
+    'collate nocase' nao e COLLATE); identificador citado ("nocase",
+    `nocase`, [nocase]) e desembrulhado p/ a clausula ser vista.
+    """
+    out = []
+    i, n = 0, len(ddl)
+    while i < n:
+        char = ddl[i]
+        if ddl.startswith("--", i):
+            end = ddl.find("\n", i)
+            i = n if end < 0 else end
+        elif ddl.startswith("/*", i):
+            end = ddl.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            out.append(" ")
+        elif char == "'":
+            i += 1
+            while i < n:
+                if ddl[i] == "'":
+                    if ddl.startswith("''", i):
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(" '' ")
+        elif char in ('"', "`"):
+            end = i + 1
+            while end < n:
+                if ddl[end] == char:
+                    if ddl.startswith(char * 2, end):
+                        end += 2
+                        continue
+                    break
+                end += 1
+            out.append(" " + ddl[i + 1:end].replace(char * 2, char)
+                       + " ")
+            i = end + 1
+        elif char == "[":
+            end = ddl.find("]", i + 1)
+            end = n if end < 0 else end
+            out.append(" " + ddl[i + 1:end] + " ")
+            i = end + 1
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
+def _ddl_clause_divergent(ddl: str) -> bool:
+    """Clausulas fora do contrato no DDL da tabela.
+
+    COLLATE divergente (NOCASE/RTRIM/desconhecida) muda igualdade e
+    unicidade sem mudar nome/tipo/PK/default: status 'PENDING'
+    casava 'pending', chave idempotente 'ABC' colidia com 'abc',
+    get_project('PROJ') achava 'proj'. BINARY explicito e o padrao
+    implicito e e aceito. DEFERRABLE/MATCH nao aparecem em
+    pragma_foreign_key_list (MATCH FULL volta como NONE), logo a
+    clausula e conferida no DDL: so MATCH SIMPLE e NOT DEFERRABLE
+    [INITIALLY IMMEDIATE] sao equivalentes ao padrao. ON CONFLICT
+    divergente (sonda sqlite-master) tambem nao aparece em pragma
+    algum: REPLACE sobrescrevia projeto/tarefa em duplicata crua,
+    IGNORE descartava relatorio duplicado em silencio, ROLLBACK
+    desfazia a transacao inteira; so ABORT explicito (o padrao) e
+    equivalente. STRICT so no sql mudava a regra de armazenamento
+    (blob em coluna TEXT passava a IntegrityError cru).
+    """
+    text = _ddl_without_literals(ddl)
+    if any(m.group(1).upper() != "BINARY" for m in re.finditer(
+            r"\bCOLLATE\s+([A-Za-z_][A-Za-z0-9_]*)", text,
+            re.IGNORECASE)):
+        return True
+    if any(m.group(1).upper() != "SIMPLE" for m in re.finditer(
+            r"\bMATCH\s+([A-Za-z_][A-Za-z0-9_]*)", text,
+            re.IGNORECASE)):
+        return True
+    if re.search(r"\bINITIALLY\s+DEFERRED\b", text, re.IGNORECASE):
+        return True
+    for match in re.finditer(r"\bDEFERRABLE\b", text, re.IGNORECASE):
+        before = text[:match.start()].rstrip()
+        if not re.search(r"\bNOT$", before, re.IGNORECASE):
+            return True
+    if any(m.group(1).upper() != "ABORT" for m in re.finditer(
+            r"\bON\s+CONFLICT\s+([A-Za-z_][A-Za-z0-9_]*)", text,
+            re.IGNORECASE)):
+        return True
+    # STRICT e opcao de tabela apos o fecha-parenteses das colunas
+    # (com ou sem WITHOUT ROWID, em qualquer ordem); a palavra em
+    # literal/comentario ja foi removida e nome de constraint fica
+    # dentro dos parenteses, logo nao casa aqui.
+    if re.search(r"\)\s*(?:WITHOUT\s+ROWID\s*,\s*)?STRICT\b",
+                 text, re.IGNORECASE):
+        return True
+    return False
+
+
+def _master_sql_header_ok(sql, obj_type: str, name: str,
+                          tbl_name: str) -> bool:
+    """Cabecalho do sql do sqlite_master confere com a entrada.
+
+    O carregador de schema do SQLite ja recusa a maioria das
+    adulteracoes de type/name/tbl_name/rootpage/sql (nome no sql
+    divergente, rootpage invalido/duplicado/trocado via
+    integrity_check, sql NULL/inteiro/blob, entrada duplicada),
+    mas CREATE TEMP TABLE no sql de tabela conhecida abria e
+    operava (sonda sqlite-master): num dump/restore a tabela
+    viraria temporaria e os dados sumiriam do schema principal.
+    Cabecalho esperado e CREATE TABLE nome( / CREATE UNIQUE
+    INDEX nome ON tbl_name(, com IF NOT EXISTS, citacao e caixa
+    equivalentes aceitos (literais/comentarios removidos antes).
+    """
+    if not isinstance(sql, str):
+        return False
+    text = _ddl_without_literals(sql)
+    if obj_type == "table":
+        match = re.match(
+            r"\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", text, re.IGNORECASE)
+        return bool(match) and match.group(1).lower() == name.lower()
+    match = re.match(
+        r"\s*CREATE\s+UNIQUE\s+INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s+ON\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", text, re.IGNORECASE)
+    return bool(match) and match.group(1).lower() == name.lower() \
+        and match.group(2).lower() == tbl_name.lower()
+
+
+def _canonical_default(dflt):
+    """Literal de DEFAULT canonizado p/ comparar definicoes.
+
+    None/NULL -> None; texto -> ('str', valor); numero integral ->
+    ('int', valor); blob -> ('blob', bytes); qualquer outra
+    expressao -> ('expr', texto), que nao casa com literal esperado.
+    """
+    if dflt is None:
+        return None
+    text = str(dflt).strip()
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        inner = text[1:-1].strip()
+        # So desembrulha se o parenteses externo fecha no fim.
+        depth = 0
+        wraps = True
+        for index, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and index != len(text) - 1:
+                    wraps = False
+                    break
+        if not wraps or depth != 0:
+            break
+        text = inner
+    if text.upper() in ("NULL", ""):
+        return None
+    if text.upper() in ("TRUE", "FALSE"):
+        return ("int", int(text.upper() == "TRUE"))
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return ("str", text[1:-1].replace("''", "'"))
+    if len(text) >= 3 and text[0] in "xX" and text[1] == "'" \
+            and text[-1] == "'":
+        try:
+            return ("blob", bytes.fromhex(text[2:-1]))
+        except ValueError:
+            return ("expr", text)
+    try:
+        return ("int", int(text, 0))
+    except ValueError:
+        pass
+    try:
+        number = float(text)
+    except ValueError:
+        return ("expr", text)
+    if number == int(number) and abs(number) <= 2**63 - 1:
+        return ("int", int(number))
+    return ("expr", text)
+
 # Tolerancia de rollback (sonda tolerancia-geracao-lote7 2026-12-31):
 # o lote 8 (etapa 16) adiciona tasks.claim_generation; sem tolerancia,
 # voltar o codigo ao lote 7 com o banco ja migrado recusa a abertura
@@ -773,6 +1019,55 @@ class Store:
             self.db.close()  # nao vazar conexao de banco invalido
             raise
 
+    def _index_shape_ok(self, name: str, table: str) -> bool:
+        """Indice so e conhecido na forma exata esperada.
+
+        Antes bastava sql NULL (autoindex de qualquer UNIQUE, ex.:
+        claim_generation UNIQUE quebrava claim/create) ou nome
+        permitido em qualquer coluna (indice nao-unico com nome
+        fabrica_tasks_idempotency_key sobre claim_generation abria
+        SEM o unico de idempotency_key: o CREATE IF NOT EXISTS da
+        migracao virava no-op e o retorno era ignorado). Formas
+        legitimas: autoindex de PK, autoindex UNIQUE de
+        idempotency_key (tasks/reports) e os indices nomeados de
+        migracao, unicos e nao-parciais sobre idempotency_key.
+        """
+        info = None
+        for row in self.db.execute(
+                "SELECT name,\"unique\",origin,partial FROM "
+                "pragma_index_list(?)", (table,)):
+            if row[0] == name:
+                info = row
+        if info is None or info[3]:  # parcial nunca e o esperado
+            return False
+        # Collation/direcao da chave (sondas ddl-residual e indices):
+        # indice unico nomeado sobre idempotency_key COLLATE NOCASE
+        # passava na forma e tornava a unicidade case-insensitive
+        # ('ABC' bloqueava 'abc' com IntegrityError cru); DESC em
+        # unico nomeado/autoindex/PK tambem passava (scan por indice
+        # invertido, schema divergente do esperado). Chave esperada
+        # e coluna real (cid>=0; expressao tem cid=-2), ASC e
+        # collation BINARY, que sao os padroes implicitos.
+        if any(r[1] < 0 or r[2] is None or r[3]
+               or (r[4] and r[4].upper() != "BINARY")
+               for r in self.db.execute(
+                   "SELECT seqno,cid,name,\"desc\",coll,\"key\" FROM "
+                   "pragma_index_xinfo(?)", (name,)) if r[5]):
+            return False
+        columns = [r[0] for r in self.db.execute(
+            "SELECT name FROM pragma_index_info(?)", (name,))]
+        if info[2] == "pk":
+            pk_columns = [e[0] for e in sorted(
+                (e for e in _EXPECTED_COLUMNS[table] if e[2]),
+                key=lambda e: e[2])]
+            return columns == pk_columns
+        if columns != ["idempotency_key"] or not info[1]:
+            return False
+        if info[2] == "u":
+            return table in ("tasks", "reports")
+        return info[2] == "c" \
+            and _ALLOWED_INDEXES.get(name) == table
+
     def _validate_existing(self) -> tuple[int, int]:
         """Recusa copia parcial/estrangeira/corrompida antes de mutar.
 
@@ -782,16 +1077,74 @@ class Store:
         """
         objects = self.db.execute(
             "SELECT type,name,tbl_name,sql FROM sqlite_master").fetchall()
+        table_sql = {name: sql or "" for obj_type, name, _, sql in objects
+                     if obj_type == "table"}
         for obj_type, name, tbl_name, sql in objects:
             if obj_type == "table" and name in (
-                    *_EXPECTED_COLUMNS, "sqlite_sequence"):
+                    *_EXPECTED_COLUMNS, "sqlite_sequence") \
+                    and _master_sql_header_ok(
+                        sql, obj_type, name, tbl_name):
                 continue
+            # Autoindex legitimo tem sql NULL; indice nomeado tem o
+            # cabecalho CREATE UNIQUE INDEX nome ON tabela(.
             if obj_type == "index" and tbl_name in _EXPECTED_COLUMNS \
-                    and (sql is None or name in _ALLOWED_INDEXES):
+                    and (sql is None if name.startswith(
+                        "sqlite_autoindex_") else
+                        _master_sql_header_ok(
+                            sql, obj_type, name, tbl_name)) \
+                    and self._index_shape_ok(name, tbl_name):
                 continue
             raise sqlite3.DatabaseError(
                 "banco com objeto de schema desconhecido "
                 f"({obj_type}); restauração recusada, nada foi alterado")
+        # sqlite_sequence so e conhecida na forma interna exata
+        # (sonda sqlite-master): colunas x,y ou name/seq tipados
+        # com NOT NULL/default abriam e o AUTOINCREMENT seguia
+        # posicional, mas SELECT name,seq quebrava com
+        # OperationalError cru e o sql divergia do que qualquer
+        # caminho legitimo cria. Ausencia com tabela AUTOINCREMENT
+        # presente ja recusa no integrity_check abaixo.
+        if any(obj_type == "table" and name == "sqlite_sequence"
+               for obj_type, name, _, _ in objects) and [
+                tuple(r) for r in self.db.execute(
+                    "SELECT * FROM pragma_table_xinfo(?)",
+                    ("sqlite_sequence",))] != [
+                        (0, "name", "", 0, None, 0, 0),
+                        (1, "seq", "", 0, None, 0, 0)]:
+            raise sqlite3.DatabaseError(
+                "tabela sqlite_sequence com definicao divergente "
+                "do schema; restauração recusada, nada foi alterado")
+        # Inventario exato de indices (sonda indices): a forma
+        # individual ok nao bastava -- unico de idempotency_key
+        # duplicado (autoindex+named, ou os dois named de reports)
+        # abria fora do schema que qualquer caminho legitimo cria.
+        # Contagem por tabela presente: PK (projects/agents/deps)
+        # exatamente 1; tasks/reports 0 ou 1 (0 e o legado que a
+        # migracao completa criando o unico; duplicata preexistente
+        # sem unico recusa em _validate_restored); events/approvals
+        # 0. Tabela ausente nao pode ter indice orfao no master.
+        present_tables = {name for obj_type, name, _, _ in objects
+                          if obj_type == "table"
+                          and name in _EXPECTED_COLUMNS}
+        index_counts: dict[str, int] = {}
+        for obj_type, _name, tbl_name, _sql in objects:
+            if obj_type == "index":
+                index_counts[tbl_name] = \
+                    index_counts.get(tbl_name, 0) + 1
+        for table in _EXPECTED_COLUMNS:
+            if table not in present_tables:
+                expected_counts = (0,)
+            elif table in ("tasks", "reports"):
+                expected_counts = (0, 1)
+            elif table in ("events", "approvals"):
+                expected_counts = (0,)
+            else:
+                expected_counts = (1,)
+            if index_counts.get(table, 0) not in expected_counts:
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com inventário de índices "
+                    "divergente do schema (duplicado/extra/ausente); "
+                    "restauração recusada, nada foi alterado")
         user_version = self.db.execute(
             "PRAGMA user_version").fetchone()[0]
         application_id = self.db.execute(
@@ -815,10 +1168,100 @@ class Store:
         for table in sorted(present):
             expected = _EXPECTED_COLUMNS[table]
             migratable = _MIGRATABLE_COLUMNS.get(table, set())
+            # DDL fora do contrato (sonda migracao-geracao): CHECK
+            # adulterado quebrava o claim so na escrita; WITHOUT
+            # ROWID tira o alias de id; sem AUTOINCREMENT o id de
+            # tarefa apagada e reutilizado e o token (id,attempts,
+            # generation) pode colidir com o da tarefa nova.
+            ddl = table_sql.get(table, "")
+            if re.search(r"\bCHECK\s*\(", ddl, re.IGNORECASE) \
+                    or re.search(r"\bWITHOUT\s+ROWID\b", ddl,
+                                 re.IGNORECASE) \
+                    or _ddl_clause_divergent(ddl) \
+                    or (table in ("tasks", "events", "approvals",
+                                  "reports")
+                        and not re.search(r"\bAUTOINCREMENT\b", ddl,
+                                          re.IGNORECASE)):
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com DDL divergente do schema "
+                    "(CHECK/WITHOUT ROWID/sem AUTOINCREMENT/COLLATE/"
+                    "MATCH/DEFERRABLE/ON CONFLICT/STRICT); "
+                    "restauração recusada")
+            # table_xinfo (nao table_info): coluna GENERATED nao
+            # aparece em table_info, logo claim_generation gerada
+            # parecia ausente/migravel e a migracao vazava
+            # OperationalError cru de ADD COLUMN duplicada.
+            # SELECT *: cid,name,type,notnull,dflt_value,pk,hidden
+            # ("notnull" e palavra reservada no SELECT nomeado).
             rows = self.db.execute(
-                "SELECT name,type,pk,\"notnull\",dflt_value "
-                "FROM pragma_table_info(?)", (table,)).fetchall()
-            actual = [(r[0], (r[1] or "").upper(), r[2]) for r in rows]
+                "SELECT * FROM pragma_table_xinfo(?)",
+                (table,)).fetchall()
+            if any(r[6] for r in rows):
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com coluna gerada/oculta; "
+                    "restauração recusada")
+            actual = [(r[1], (r[2] or "").upper(), r[5]) for r in rows]
+            defs = {r[1]: (r[3], r[4]) for r in rows}
+            pk_columns = {name for name, _typ, pk in expected if pk}
+            def _def_divergent(name, definition):
+                # Coluna desconhecida e recusada logo abaixo; aqui so
+                # definicao de coluna esperada presente (migravel
+                # ausente segue migrando).
+                if name not in definition:
+                    return False
+                exp_notnull, exp_dflt = definition[name]
+                notnull, dflt = defs[name]
+                return (_canonical_default(dflt)
+                        != _canonical_default(exp_dflt)
+                        or notnull < exp_notnull
+                        or (notnull > exp_notnull
+                            and name not in pk_columns))
+            if any(_def_divergent(name, _EXPECTED_DEFS[table])
+                   for name in defs):
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com NOT NULL/default de coluna "
+                    "divergente do schema; restauração recusada")
+            # FK exatas (sonda ddl-residual; subsume a antiga recusa
+            # de FK sobre claim_generation): ausente/extra/composta/
+            # destino ou coluna errada/acao divergente recusa antes
+            # de mutar, sem esperar foreign_key_check (que com
+            # destino sem unico vazava OperationalError cru de
+            # "foreign key mismatch" na abertura).
+            grouped: dict[int, list] = {}
+            for row in self.db.execute(
+                    "SELECT id,seq,\"table\",\"from\",\"to\",on_update,"
+                    "on_delete,match FROM pragma_foreign_key_list(?)",
+                    (table,)):
+                grouped.setdefault(row[0], []).append(row)
+            actual_fks = set()
+            fk_divergent = False
+            # fk_rows, nao rows: rows e o xinfo da tabela e ainda e
+            # usado abaixo (validacao da coluna tolerada); reusar o
+            # nome sobrescrevia o xinfo com as linhas de FK e recusava
+            # todo banco com FK (interacao lote 9 x tolerancia lote 7/8).
+            for fk_rows in grouped.values():
+                fk_rows.sort(key=lambda r: r[1])
+                dest = (fk_rows[0][2] or "").lower()
+                dest_pk = [e[0] for e in sorted(
+                    (e for e in _EXPECTED_COLUMNS.get(dest, ())
+                     if e[2]), key=lambda e: e[2])]
+                actual_fks.add((
+                    tuple((r[3] or "").lower() for r in fk_rows), dest,
+                    tuple((r[4] or (dest_pk[r[1]]
+                                      if r[1] < len(dest_pk)
+                                      else "")).lower()
+                          for r in fk_rows)))
+                if any((r[5] or "").upper() != "NO ACTION"
+                       or (r[6] or "").upper() != "NO ACTION"
+                       or (r[7] or "NONE").upper()
+                       not in ("NONE", "SIMPLE") for r in fk_rows):
+                    fk_divergent = True
+            if fk_divergent or actual_fks != _EXPECTED_FKS.get(
+                    table, set()):
+                raise sqlite3.DatabaseError(
+                    f"tabela {table} com FK divergente do schema "
+                    "(ausente/extra/destino/acao); "
+                    "restauração recusada")
             names = [name for name, _, _ in actual]
             tolerated = _TOLERATED_FUTURE_COLUMNS.get(table, set())
             if len(set(names)) != len(names) or any(
@@ -875,8 +1318,8 @@ class Store:
     def _validate_tolerated_future_column(self, table, rows, objects):
         """Definicao exata de tasks.claim_generation; divergencia recusa.
 
-        rows e o pragma_table_info da tabela (nome, tipo, pk, notnull,
-        default). table_info esconde coluna gerada/oculta, logo a
+        rows e o pragma_table_xinfo da tabela (cid, nome, tipo, notnull,
+        default, pk, hidden); a presenca e o hidden vem de table_xinfo, logo a
         presenca e o hidden vem de table_xinfo; UNIQUE/indice (inclusive
         autoindex de UNIQUE inline, sem sql) e FK sobre a coluna nao
         aparecem na definicao e sao conferidos a parte, nos dois
@@ -900,7 +1343,7 @@ class Store:
             return
         if table != "tasks":
             refuse()
-        info = {r[0]: r for r in rows}
+        info = {r[1]: r for r in rows}
         row = info.get("claim_generation")
         # next_attempt_at ausente com claim_generation presente nao e
         # banco do lote 8 (ele adiciona next_attempt_at antes da
@@ -908,9 +1351,9 @@ class Store:
         # depois da geracao e a proxima abertura recusaria a posicao.
         if xinfo["claim_generation"] != 0 or row is None \
                 or "next_attempt_at" not in info \
-                or (row[1] or "").upper() != "INTEGER" or row[2] != 0 \
+                or (row[2] or "").upper() != "INTEGER" or row[5] != 0 \
                 or row[3] != 1 or row[4] != "0" \
-                or rows[-1][0] != "claim_generation":
+                or rows[-1][1] != "claim_generation":
             refuse()
         sql = next((s for obj_type, name, _, s in objects
                     if obj_type == "table" and name == table), "") or ""
@@ -944,17 +1387,23 @@ class Store:
         atual: indice ausente nao e criado ali, so sinaliza que a
         abertura precisa do caminho de migracao sob trava.
         """
+        def has_unique(table: str) -> bool:
+            # Forma exata tambem aqui (sonda indices): unico DESC/
+            # expressao/parcial nao conta como o unico esperado,
+            # mesmo que _validate_existing ja o tenha recusado.
+            return any(
+                row[1] and not row[2]
+                and self._index_shape_ok(row[0], table)
+                and [r[0] for r in self.db.execute(
+                    "SELECT name FROM pragma_index_info(?)",
+                    (row[0],))] == ["idempotency_key"]
+                for row in self.db.execute(
+                    "SELECT name,\"unique\",partial FROM "
+                    "pragma_index_list(?)", (table,)))
+
         indexes_ok = True
         for table in ("tasks", "reports"):
-            has_unique = False
-            for row in self.db.execute(
-                    "SELECT name,\"unique\",partial FROM "
-                    "pragma_index_list(?)", (table,)):
-                if row[1] and not row[2] and [r[0] for r in self.db.execute(
-                        "SELECT name FROM pragma_index_info(?)",
-                        (row[0],))] == ["idempotency_key"]:
-                    has_unique = True
-            if not has_unique:
+            if not has_unique(table):
                 indexes_ok = False
                 if not create_indexes:
                     continue
@@ -967,6 +1416,14 @@ class Store:
                     raise sqlite3.DatabaseError(
                         f"{table} com idempotency_key duplicada sem "
                         "índice único; restauração recusada") from exc
+                # IF NOT EXISTS com nome ocupado por indice errado
+                # era no-op silencioso e a abertura seguia sem o
+                # unico (sonda migracao-geracao E3): conferir o
+                # resultado, nao o comando.
+                if not has_unique(table):
+                    raise sqlite3.DatabaseError(
+                        f"{table} sem índice único de idempotency_key "
+                        "após a migração; restauração recusada")
         violations = {r[0] for r in self.db.execute(
             "PRAGMA foreign_key_check")} & set(_EXPECTED_COLUMNS)
         orphans = []
@@ -1583,7 +2040,14 @@ class Store:
                 row = self.db.execute(
                     "SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 try:
-                    self._row_to_task(row)
+                    candidate = self._row_to_task(row)
+                    if candidate.claim_generation >= 2**63 - 1:
+                        # Teto int64: claim_generation+1 transborda
+                        # p/ REAL no SQLite e o ValueError da leitura
+                        # do RETURNING bloqueava a fila inteira
+                        # (sonda migracao-geracao C-max). Venenosa:
+                        # pula sem executar, como linha ilegivel.
+                        continue
                     for dep in self.db.execute(
                             """SELECT dep.* FROM task_dependencies d
                                JOIN tasks dep ON dep.id=d.depends_on

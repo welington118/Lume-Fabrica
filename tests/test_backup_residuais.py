@@ -14,6 +14,8 @@ from lume_fabrica.store import (
     _cleanup_orphan_backup_tmps)
 
 PROJ = Project("proj", "P", "dono/repo", "dev/x", "", "", "")
+# Fixture legada corrigida (sonda ddl-residual 2026-12-31): FK
+# presente como no SCHEMA real; FK ausente e DDL divergente.
 OLD_SCHEMA = """
 CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,
  repository TEXT NOT NULL,authorized_branch TEXT NOT NULL,
@@ -22,14 +24,14 @@ CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,
 CREATE TABLE agents(id TEXT PRIMARY KEY,name TEXT NOT NULL,
  responsibility TEXT NOT NULL,capabilities TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,
- project_id TEXT NOT NULL,agent_id TEXT NOT NULL,title TEXT NOT NULL,
+ project_id TEXT NOT NULL REFERENCES projects(id),agent_id TEXT NOT NULL REFERENCES agents(id),title TEXT NOT NULL,
  kind TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',
  attempts INTEGER NOT NULL DEFAULT 0,max_attempts INTEGER NOT NULL DEFAULT 3,
  payload TEXT NOT NULL DEFAULT '{}',result TEXT NOT NULL DEFAULT '{}',
  error TEXT NOT NULL DEFAULT '',idempotency_key TEXT UNIQUE,
  created_at TEXT NOT NULL,updated_at TEXT NOT NULL,started_at TEXT);
-CREATE TABLE task_dependencies(task_id INTEGER NOT NULL,
- depends_on INTEGER NOT NULL,PRIMARY KEY(task_id,depends_on));
+CREATE TABLE task_dependencies(task_id INTEGER NOT NULL REFERENCES tasks(id),
+ depends_on INTEGER NOT NULL REFERENCES tasks(id),PRIMARY KEY(task_id,depends_on));
 CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id INTEGER,
  level TEXT NOT NULL,message TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE approvals(id INTEGER PRIMARY KEY AUTOINCREMENT,
