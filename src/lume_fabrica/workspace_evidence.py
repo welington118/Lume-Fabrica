@@ -61,13 +61,23 @@ _CHUNK = 1024 * 1024
 
 
 def _is_sensitive_name(name: str) -> bool:
+    # Mesma regra de security._is_sensitive_name: as duas cópias já
+    # divergiram (id_rsa/secrets.* escapavam aqui, sonda 2026-12-31
+    # 08:29) — manter os dois lados idênticos ao alterar.
     lowered = name.casefold()
     if lowered in SENSITIVE_FILENAMES or lowered.endswith(SENSITIVE_SUFFIXES):
         return True
     if lowered == ".env" or (lowered.startswith(".env.")
                              and not lowered.endswith(".example")):
         return True
-    return lowered.startswith("service-account") and lowered.endswith(".json")
+    if lowered.startswith("service-account") and lowered.endswith(".json"):
+        return True
+    if lowered.startswith("secrets."):
+        return True
+    # Chave SSH sem extensão (id_rsa); a pública (.pub) não é segredo.
+    stem = lowered.split(".", 1)[0]
+    return stem in ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa") \
+        and not lowered.endswith(".pub")
 
 
 def _check_int(name: str, value, low: int, high: int) -> None:

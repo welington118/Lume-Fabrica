@@ -222,9 +222,12 @@ class OperacaoSimuladaTest(unittest.TestCase):
                       [c.path for c in report.origin_diff.unverified])
         self.assertNotIn("F" * 20, json.dumps(report.to_dict()))
 
-    def test_falha_de_es_rollback_sem_metade(self):
-        # "pasta" vira diretório na 2ª operação e a 3ª tenta escrever
-        # arquivo sobre ela: falha de E/S no meio, rollback desfaz tudo.
+    def test_conflito_interno_recusado_antes_de_aplicar(self):
+        # "pasta" viraria diretório na 2ª operação e a 3ª tentaria
+        # escrever arquivo sobre ela: conflito conhecível na validação
+        # (2026-12-31 08:29), recusado antes de aplicar qualquer uma.
+        # Rollback de falha de E/S segue provado em
+        # test_validacao_plano_0829 (falha injetada).
         plan = (
             SimulatedFileOperation("write", "primeiro.txt", "criado\n"),
             SimulatedFileOperation("write", "pasta/novo.txt", "x\n"),
@@ -239,12 +242,13 @@ class OperacaoSimuladaTest(unittest.TestCase):
                 pending.id, "approve", decided_by="simulacao-local",
                 reason="teste")
             result = session.run(self.store)
-            self.assertEqual(result.status, ExecutionStatus.FAILED)
+            self.assertEqual(result.status, ExecutionStatus.BLOCKED_POLICY)
             self.assertFalse(
                 (Path(session.copy_path) / "primeiro.txt").exists())
             self.assertFalse((Path(session.copy_path) / "pasta").exists())
             self.assertEqual(session.report().copy_diff.changed_paths, ())
-            self.assertIn("rollback", session.executor.refused[0].reason)
+            self.assertIn("pasta criada pelo próprio plano",
+                          session.executor.refused[0].reason)
 
     def test_segredo_no_caminho_redigido_na_evidencia(self):
         plan = (SimulatedFileOperation(

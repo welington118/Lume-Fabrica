@@ -508,12 +508,18 @@ _EXPECTED_FKS = {
 }
 
 
-def _ddl_without_literals(ddl: str) -> str:
+def _ddl_without_literals(ddl: str, unwrap_quoted: bool = True) -> str:
     """DDL sem literais/comentarios p/ procurar clausulas.
 
     Texto entre aspas simples e comentario nao sao clausula (default
     'collate nocase' nao e COLLATE); identificador citado ("nocase",
     `nocase`, [nocase]) e desembrulhado p/ a clausula ser vista.
+    Com unwrap_quoted=False o identificador citado vira marcador:
+    palavra-chave dentro de nome citado (CONSTRAINT "autoincrement",
+    [check (], [without rowid]) nao e clausula (sonda recusa-ddl
+    2026-12-31: a busca crua no DDL aceitava AUTOINCREMENT so em
+    comentario/nome citado -- id reutilizado -- e recusava
+    comentario legitimo citando CHECK/WITHOUT ROWID).
     """
     out = []
     i, n = 0, len(ddl)
@@ -546,13 +552,15 @@ def _ddl_without_literals(ddl: str) -> str:
                         continue
                     break
                 end += 1
-            out.append(" " + ddl[i + 1:end].replace(char * 2, char)
+            out.append(" " + (ddl[i + 1:end].replace(char * 2, char)
+                              if unwrap_quoted else "_quoted_")
                        + " ")
             i = end + 1
         elif char == "[":
             end = ddl.find("]", i + 1)
             end = n if end < 0 else end
-            out.append(" " + ddl[i + 1:end] + " ")
+            out.append(" " + (ddl[i + 1:end] if unwrap_quoted
+                              else "_quoted_") + " ")
             i = end + 1
         else:
             out.append(char)
@@ -676,13 +684,23 @@ def _canonical_default(dflt):
             return ("blob", bytes.fromhex(text[2:-1]))
         except ValueError:
             return ("expr", text)
+    # So literal numerico ASCII do SQLite (sonda recusa-ddl
+    # 2026-12-31): int()/float() do Python aceitam digito Unicode
+    # (DEFAULT com digito arabico canonizava p/ 3 e abria, mas no
+    # SQLite e identificador, nao numero), 0b0 e 1_0; e float nao
+    # finito (DEFAULT 1e999, alcancavel) vazava OverflowError cru
+    # na abertura em vez de recusa DatabaseError. Fora do padrao
+    # ou nao-finito e expressao divergente, fail-closed.
+    if not re.fullmatch(
+            r"[+-]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+(?:\.[0-9]*)?|"
+            r"\.[0-9]+)(?:[eE][+-]?[0-9]+)?)", text):
+        return ("expr", text)
     try:
         return ("int", int(text, 0))
     except ValueError:
         pass
-    try:
-        number = float(text)
-    except ValueError:
+    number = float(text)
+    if number != number or number in (float("inf"), float("-inf")):
         return ("expr", text)
     if number == int(number) and abs(number) <= 2**63 - 1:
         return ("int", int(number))
@@ -1174,14 +1192,25 @@ class Store:
             # tarefa apagada e reutilizado e o token (id,attempts,
             # generation) pode colidir com o da tarefa nova.
             ddl = table_sql.get(table, "")
-            if re.search(r"\bCHECK\s*\(", ddl, re.IGNORECASE) \
-                    or re.search(r"\bWITHOUT\s+ROWID\b", ddl,
+            # Palavra-chave so fora de literal/comentario/nome
+            # citado (sonda recusa-ddl 2026-12-31); AUTOINCREMENT
+            # so na posicao da gramatica (PRIMARY KEY [ASC|DESC]
+            # [ON CONFLICT x] AUTOINCREMENT), nao palavra solta.
+            keyword_ddl = _ddl_without_literals(
+                ddl, unwrap_quoted=False)
+            if re.search(r"\bCHECK\s*\(", keyword_ddl,
+                         re.IGNORECASE) \
+                    or re.search(r"\bWITHOUT\s+ROWID\b", keyword_ddl,
                                  re.IGNORECASE) \
                     or _ddl_clause_divergent(ddl) \
                     or (table in ("tasks", "events", "approvals",
                                   "reports")
-                        and not re.search(r"\bAUTOINCREMENT\b", ddl,
-                                          re.IGNORECASE)):
+                        and not re.search(
+                            r"\bPRIMARY\s+KEY(?:\s+(?:ASC|DESC))?"
+                            r"(?:\s+ON\s+CONFLICT\s+"
+                            r"[A-Za-z_][A-Za-z0-9_]*)?"
+                            r"\s+AUTOINCREMENT\b",
+                            keyword_ddl, re.IGNORECASE)):
                 raise sqlite3.DatabaseError(
                     f"tabela {table} com DDL divergente do schema "
                     "(CHECK/WITHOUT ROWID/sem AUTOINCREMENT/COLLATE/"
@@ -1357,7 +1386,13 @@ class Store:
             refuse()
         sql = next((s for obj_type, name, _, s in objects
                     if obj_type == "table" and name == table), "") or ""
-        if re.search(r"\bcheck\b", sql, re.IGNORECASE):
+        # Lote 11 (etapa 23): CHECK so fora de literal/comentario/
+        # nome citado, como no caminho principal; a busca crua
+        # recusava comentario legitimo citando check (fail-closed
+        # indevido). CHECK real continua recusando.
+        if re.search(r"\bcheck\b",
+                     _ddl_without_literals(sql, unwrap_quoted=False),
+                     re.IGNORECASE):
             refuse()
         for (index_name,) in self.db.execute(
                 "SELECT name FROM pragma_index_list(?)", (table,)):

@@ -45,7 +45,8 @@ from .executors import (
     ExecutionStatus, run_gated)
 from .security import redact_text
 from .simulated_operation import (
-    RefusedOperation, SimulatedFileOperation, _validate_plan, plan_sha256)
+    RefusedOperation, SimulatedFileOperation, _canonical_value,
+    _validate_plan, plan_sha256)
 from .workspace_evidence import (
     IsolatedWorkspace, WorkspaceDiff, WorkspaceLimits, WorkspaceSnapshot,
     diff_snapshots, snapshot_workspace)
@@ -80,19 +81,31 @@ class AndroidMockPipelineSpec:
         return f"{ARTIFACT_DIR}/{self.app_name}-{self.variant}-SIMULADO.txt"
 
     def sha256(self) -> str:
+        # Total sobre spec malformada (bytes/surrogate/tipo errado):
+        # hash p/ aprovação nunca explode antes da recusa registrada.
+        # Spec legítima mantém exatamente o hash histórico.
+        def value(item):
+            if item is None or isinstance(item, (bool, int)):
+                return item
+            if isinstance(item, float) and item == item \
+                    and abs(item) != float("inf"):
+                return item
+            return _canonical_value(item)
+
         canonical = json.dumps({
-            "plan_sha256": plan_sha256(self.operations)
-            if isinstance(self.operations, tuple) else "?",
-            "app_name": self.app_name, "variant": self.variant,
-            "fail_at": self.fail_at,
+            "plan_sha256": plan_sha256(self.operations),
+            "app_name": value(self.app_name),
+            "variant": value(self.variant),
+            "fail_at": value(self.fail_at),
             "extra_log_sha256": [hashlib.sha256(
-                line.encode()).hexdigest()
+                line.encode("utf-8", "surrogatepass")).hexdigest()
                 if isinstance(line, str) else "?"
                 for line in self.extra_log_lines]
             if isinstance(self.extra_log_lines, tuple) else "?",
-            "declare_real_apk": self.declare_real_apk,
+            "declare_real_apk": value(self.declare_real_apk),
         }, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(canonical.encode()).hexdigest()
+        return hashlib.sha256(
+            canonical.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -105,7 +118,7 @@ class AndroidMockExecutionRequest(ExecutionRequest):
     def approval_payload(self) -> dict:
         return {**super().approval_payload(),
                 "android_mock_pipeline_sha256": self.spec.sha256(),
-                "android_mock_artifact": self.spec.artifact_path,
+                "android_mock_artifact": self.spec.artifact_path[:512],
                 "android_mock_apk_real": False}
 
 
@@ -120,13 +133,15 @@ class StageRecord:
                 "detalhe": redact_text(self.detail)[:500]}
 
 
-def _validate_spec(spec: AndroidMockPipelineSpec,
-                   workdir: Path) -> list[RefusedOperation]:
+def _validate_spec(spec: AndroidMockPipelineSpec, workdir: Path,
+                   limits: WorkspaceLimits | None = None
+                   ) -> list[RefusedOperation]:
     refused: list[RefusedOperation] = []
 
     def refuse(reason: str) -> None:
         refused.append(RefusedOperation(
-            {"kind": "pipeline", "path": redact_text(spec.artifact_path)
+            {"kind": "pipeline",
+             "path": redact_text(spec.artifact_path)[:512]
              if isinstance(spec.app_name, str) else "?",
              "content_sha256": None, "content_bytes": 0}, reason))
 
@@ -140,7 +155,9 @@ def _validate_spec(spec: AndroidMockPipelineSpec,
         refuse("variant simulada só aceita 'debug' (release real exige "
                "compilação e autorização próprias)")
     if spec.fail_at is not None and spec.fail_at not in STAGES:
-        refuse(f"fail_at fora das etapas conhecidas: {spec.fail_at!r}")
+        shown = redact_text(spec.fail_at)[:80] if isinstance(
+            spec.fail_at, str) else f"<{type(spec.fail_at).__name__}>"
+        refuse(f"fail_at fora das etapas conhecidas: {shown!r}")
     if not isinstance(spec.extra_log_lines, tuple) \
             or len(spec.extra_log_lines) > MAX_LOG_LINES \
             or any(not isinstance(line, str)
@@ -148,19 +165,35 @@ def _validate_spec(spec: AndroidMockPipelineSpec,
                    for line in spec.extra_log_lines):
         refuse(f"extra_log_lines: até {MAX_LOG_LINES} linhas de texto de "
                f"até {MAX_LOG_LINE_CHARS} caracteres")
-    refused.extend(_validate_plan(spec.operations, workdir))
-    if isinstance(spec.app_name, str) and _APP_SLUG.fullmatch(spec.app_name):
+    refused.extend(_validate_plan(spec.operations, workdir, limits))
+    if isinstance(spec.app_name, str) and _APP_SLUG.fullmatch(spec.app_name) \
+            and isinstance(workdir, Path):
         artifact = workdir.joinpath(*PurePosixPath(spec.artifact_path).parts)
-        if any(isinstance(op, SimulatedFileOperation)
-               and op.path == spec.artifact_path for op in spec.operations):
+        # Colisão pelo caminho NORMALIZADO: "./artefatos-simulados/..."
+        # e "artefatos-simulados//..." são o mesmo arquivo do artefato;
+        # e arquivo do plano na pasta do artefato bloquearia a etapa.
+        planned = []
+        if isinstance(spec.operations, tuple):
+            for op in spec.operations:
+                if isinstance(op, SimulatedFileOperation) \
+                        and isinstance(op.path, str):
+                    planned.append("/".join(PurePosixPath(op.path).parts))
+        if spec.artifact_path in planned:
             refuse("plano escreve no caminho do artefato simulado: colisão "
                    "recusada")
-        if artifact.is_symlink() or artifact.exists():
-            refuse("artefato simulado já existe na cópia: sobrescrita "
-                   "recusada")
-        parent = artifact.parent
-        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
-            refuse("pasta do artefato não é diretório real da cópia")
+        if ARTIFACT_DIR in planned:
+            refuse("plano cria arquivo na pasta do artefato simulado: "
+                   "colisão recusada")
+        try:
+            if artifact.is_symlink() or artifact.exists():
+                refuse("artefato simulado já existe na cópia: sobrescrita "
+                       "recusada")
+            parent = artifact.parent
+            if parent.is_symlink() \
+                    or (parent.exists() and not parent.is_dir()):
+                refuse("pasta do artefato não é diretório real da cópia")
+        except (OSError, ValueError):
+            refuse("caminho do artefato simulado não verificável")
     return refused
 
 
@@ -317,7 +350,7 @@ class AndroidMockPipelineExecutor:
             log_lines.append(f"[{stage.name}] ok - {detail}")
 
         def prepare() -> None:
-            refused = _validate_spec(self.spec, workdir)
+            refused = _validate_spec(self.spec, workdir, self._limits)
             if refused:
                 self.refused = tuple(refused)
                 raise _RefusedPipeline
@@ -373,7 +406,7 @@ class AndroidMockPipelineExecutor:
 
         bodies = [
             (prepare, "workspace isolado conferido, spec/plano válidos"),
-            (apply_plan, f"{len(self.spec.operations)} operação(ões) do "
+            (apply_plan, f"{len(self.spec.operations) if isinstance(self.spec.operations, tuple) else 0} operação(ões) do "
                          "plano aplicada(s) só na cópia"),
             (compile_simulated, "artefato placeholder SIMULADO gerado "
                                 "(não é APK)"),

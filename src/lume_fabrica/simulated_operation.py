@@ -16,9 +16,18 @@ Regras duras:
   não autoriza outro, e a aprovação continua de uso único (``run_gated``);
 * caminho absoluto, ``..``, symlink (alvo ou ancestral), arquivo sensível
   (``.env``/chaves/credenciais), pasta ignorada pela evidência
-  (``.git``/``build``/cache — escrever ali sumiria do diff) e alvo que é
-  pasta/especial são recusados *antes* de aplicar qualquer operação
-  (plano recusado é atômico: nada é aplicado) e ficam registrados;
+  (``.git``/``build``/cache — escrever ali sumiria do diff), alvo que é
+  pasta/especial, hardlink (escrever atravessaria p/ fora da cópia),
+  conflito dentro do próprio plano (arquivo e filho dele), componente
+  acima de 255 bytes e profundidade/ignorado além dos limites da
+  evidência (escrita invisível ao diff) são recusados *antes* de
+  aplicar qualquer operação (plano recusado é atômico: nada é
+  aplicado) e ficam registrados;
+* plano malformado (tipo errado, campo bytes/surrogate, operação que
+  não é ``SimulatedFileOperation``) também é recusa registrada, nunca
+  exceção crua antes do gate: ``plan_sha256`` é total sobre dado
+  malformado (hash distinto por tipo/valor) e a evidência da recusa é
+  limitada e redigida;
 * falha de E/S no meio da aplicação desfaz o que já foi aplicado
   (rollback em memória, com tetos pequenos de propósito);
 * conteúdo nunca entra na evidência — só hash/tamanho e caminho redigido.
@@ -76,14 +85,19 @@ class SimulatedFileOperation:
     content: str = ""       # só p/ write; nunca entra na evidência
 
     def content_bytes(self) -> bytes:
-        return self.content.encode("utf-8") if isinstance(
+        # surrogatepass: conteúdo com surrogate é recusado na validação
+        # e nunca escrito, mas hash/evidência não podem explodir antes
+        # da recusa registrada (e o hash continua distinto do vazio).
+        return self.content.encode("utf-8", "surrogatepass") if isinstance(
             self.content, str) else b""
 
     def to_evidence(self) -> dict:
         data = self.content_bytes()
         return {
-            "kind": self.kind if isinstance(self.kind, str) else "?",
-            "path": redact_text(self.path) if isinstance(
+            # kind fora do permitido vira "?": valor cru pode ser enorme
+            # ou conter segredo; o motivo da recusa traz trecho redigido.
+            "kind": self.kind if self.kind in _KINDS else "?",
+            "path": redact_text(self.path)[:512] if isinstance(
                 self.path, str) else "?",
             "content_sha256": hashlib.sha256(data).hexdigest()
             if self.kind == "write" else None,
@@ -91,14 +105,53 @@ class SimulatedFileOperation:
         }
 
 
-def plan_sha256(operations: tuple[SimulatedFileOperation, ...]) -> str:
-    """Hash canônico do plano; é o que a aprovação vincula."""
-    canonical = json.dumps(
-        [{"kind": op.kind, "path": op.path,
-          "content_sha256": hashlib.sha256(op.content_bytes()).hexdigest()}
-         for op in operations],
-        sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(canonical.encode()).hexdigest()
+def _safe_repr_sha256(value) -> str:
+    try:
+        text = repr(value)[:2000]
+    except Exception:  # repr hostil/quebrado não derruba o hash
+        text = f"<{type(value).__name__}>"
+    return hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _canonical_value(value):
+    """Valor canônico p/ hash: str UTF-8 válida entra crua (compatível
+    com o hash histórico); qualquer outro tipo/surrogate entra marcado
+    por tipo+hash, sem exceção e sem colidir com a string equivalente."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return {"invalid_str_sha256": _safe_repr_sha256(value)}
+        return value
+    return {"invalid_type": type(value).__name__,
+            "sha256": _safe_repr_sha256(value)}
+
+
+def _canonical_operation(op):
+    if not isinstance(op, SimulatedFileOperation):
+        return {"invalid_operation": type(op).__name__,
+                "sha256": _safe_repr_sha256(op)}
+    return {"kind": _canonical_value(op.kind),
+            "path": _canonical_value(op.path),
+            "content_sha256": hashlib.sha256(op.content_bytes()).hexdigest()
+            if isinstance(op.content, str) else _canonical_value(op.content)}
+
+
+def plan_sha256(operations) -> str:
+    """Hash canônico do plano; é o que a aprovação vincula.
+
+    Total sobre plano malformado: aprovar/recusar nunca explode com
+    TypeError/UnicodeEncodeError antes da recusa registrada do
+    executor.  Plano legítimo mantém exatamente o hash histórico.
+    """
+    if isinstance(operations, tuple):
+        canonical = [_canonical_operation(op) for op in operations]
+    else:
+        canonical = {"invalid_operations": type(operations).__name__,
+                     "sha256": _safe_repr_sha256(operations)}
+    text = json.dumps(canonical, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -110,7 +163,10 @@ class SimulatedExecutionRequest(ExecutionRequest):
     def approval_payload(self) -> dict:
         return {**super().approval_payload(),
                 "simulated_plan_sha256": plan_sha256(self.operations),
-                "simulated_operations": len(self.operations)}
+                # -1 = plano nem é tupla (recusa registrada no executor,
+                # sem TypeError no payload antes do gate).
+                "simulated_operations": len(self.operations)
+                if isinstance(self.operations, tuple) else -1}
 
 
 @dataclass(frozen=True)
@@ -122,13 +178,38 @@ class RefusedOperation:
         return {"operation": self.operation, "reason": self.reason}
 
 
-def _validate_plan(operations, workdir: Path) -> list[RefusedOperation]:
-    """Valida o plano inteiro contra a cópia; lista vazia = pode aplicar."""
+def _blank_refusal(reason: str) -> RefusedOperation:
+    return RefusedOperation(
+        {"kind": "?", "path": "?", "content_sha256": None,
+         "content_bytes": 0}, reason)
+
+
+def _validate_plan(operations, workdir: Path,
+                   limits: WorkspaceLimits | None = None
+                   ) -> list[RefusedOperation]:
+    """Valida o plano inteiro contra a cópia; lista vazia = pode aplicar.
+
+    Nunca levanta por plano/workdir/limits malformados: devolve recusa
+    registrada.  ``limits`` são os mesmos da evidência (snapshot/diff):
+    escrever além deles (profundidade, ignorado extra, arquivo maior
+    que o teto de hash) sumiria do diff, então recusa aqui também.
+    """
     refused: list[RefusedOperation] = []
 
     def refuse(op, reason: str) -> None:
         refused.append(RefusedOperation(op.to_evidence(), reason))
 
+    if limits is not None and not isinstance(limits, WorkspaceLimits):
+        return [_blank_refusal("limits da evidência inválidos")]
+    limits = limits or WorkspaceLimits()
+    if not isinstance(workdir, Path) or workdir.is_symlink() \
+            or not workdir.is_dir():
+        return [_blank_refusal(
+            "workdir da cópia inválido (não é diretório real)")]
+    try:
+        workdir = workdir.resolve()
+    except (OSError, ValueError):
+        return [_blank_refusal("workdir da cópia não verificável")]
     if not isinstance(operations, tuple) or not operations:
         return [RefusedOperation(
             {"kind": "?", "path": "?", "content_sha256": None,
@@ -140,30 +221,43 @@ def _validate_plan(operations, workdir: Path) -> list[RefusedOperation]:
             f"plano acima do teto de {MAX_OPERATIONS} operações")]
     total = 0
     seen: set[str] = set()
+    planned_files: set[str] = set()   # arquivos que o plano cria/sobrescreve
+    planned_dirs: set[str] = set()    # pastas que o plano cria p/ chegar neles
+    ignore_dirs = DEFAULT_IGNORE_DIRS | {
+        name.casefold() for name in limits.extra_ignore_dirs}
+    ignore_patterns = DEFAULT_IGNORE_FILE_PATTERNS \
+        + limits.extra_ignore_patterns
+    max_content = min(MAX_CONTENT_BYTES, limits.max_file_bytes)
+    max_total = min(MAX_TOTAL_CONTENT_BYTES, limits.max_total_bytes)
     for op in operations:
         if not isinstance(op, SimulatedFileOperation):
-            refused.append(RefusedOperation(
-                {"kind": "?", "path": "?", "content_sha256": None,
-                 "content_bytes": 0}, "operação não é SimulatedFileOperation"))
+            refused.append(_blank_refusal(
+                "operação não é SimulatedFileOperation"))
             continue
         if op.kind not in _KINDS:
-            refuse(op, f"tipo de operação não permitido: {op.kind!r}")
+            shown = redact_text(op.kind)[:80] if isinstance(
+                op.kind, str) else f"<{type(op.kind).__name__}>"
+            refuse(op, f"tipo de operação não permitido: {shown!r}")
             continue
         if not isinstance(op.content, str):
             refuse(op, "conteúdo deve ser texto")
+            continue
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in op.content):
+            refuse(op, "conteúdo deve ser texto UTF-8 válido (sem surrogate)")
             continue
         if op.kind == "delete" and op.content:
             refuse(op, "delete não aceita conteúdo")
             continue
         size = len(op.content_bytes())
         total += size
-        if size > MAX_CONTENT_BYTES:
-            refuse(op, f"conteúdo acima do teto de {MAX_CONTENT_BYTES} bytes")
+        if size > max_content:
+            refuse(op, f"conteúdo acima do teto de {max_content} bytes")
             continue
         path = op.path
         if not isinstance(path, str) or not path.strip() \
                 or len(path) > 500 or "\\" in path \
-                or any(ord(ch) < 32 for ch in path):
+                or any(ord(ch) < 32 or ord(ch) == 127
+                       or 0xD800 <= ord(ch) <= 0xDFFF for ch in path):
             refuse(op, "caminho inválido")
             continue
         if PurePosixPath(path).is_absolute() \
@@ -180,55 +274,88 @@ def _validate_plan(operations, workdir: Path) -> list[RefusedOperation]:
             refuse(op, "caminho duplicado no plano")
             continue
         seen.add(relative)
-        if any(part.casefold() in DEFAULT_IGNORE_DIRS for part in parts[:-1]):
+        if any(len(part.encode("utf-8")) > 255 for part in parts):
+            # Componente acima do NAME_MAX: o SO recusaria no meio da
+            # aplicação (e resolve()/exists() vazam OSError cru aqui).
+            refuse(op, "componente de caminho acima de 255 bytes")
+            continue
+        if len(parts) > limits.max_depth + 1:
+            refuse(op, "caminho profundo demais p/ a evidência "
+                       "(snapshot truncaria; escrita invisível ao diff)")
+            continue
+        if any(part.casefold() in ignore_dirs for part in parts[:-1]):
             refuse(op, "pasta ignorada pela evidência (.git/build/cache): "
                        "escrita invisível ao diff recusada")
             continue
         if any(fnmatch.fnmatchcase(parts[-1], pattern)
-               for pattern in DEFAULT_IGNORE_FILE_PATTERNS):
+               for pattern in ignore_patterns):
             refuse(op, "arquivo ignorado pela evidência: escrita invisível "
                        "ao diff recusada")
             continue
         if _is_sensitive_name(parts[-1]):
             refuse(op, "arquivo sensível (.env/chave/credencial) recusado")
             continue
+        # Conflito dentro do próprio plano é conhecível antes de
+        # aplicar: arquivo criado pelo plano não pode ser ancestral de
+        # outra operação, nem pasta criada por ele pode virar alvo.
+        prefixes = ["/".join(parts[:i]) for i in range(1, len(parts))]
+        if any(prefix in planned_files for prefix in prefixes):
+            refuse(op, "ancestral é arquivo criado pelo próprio plano")
+            continue
+        if relative in planned_dirs:
+            refuse(op, "alvo é pasta criada pelo próprio plano")
+            continue
         # Ancestral existente tem de ser pasta real: symlink p/ fora (ou
         # arquivo no meio do caminho) escaparia/quebraria o confinamento.
-        cursor = workdir
-        escaped = False
-        for part in parts[:-1]:
-            cursor = cursor / part
-            if cursor.is_symlink():
-                refuse(op, "pasta ancestral é symlink: escrita fora da "
-                           "cópia recusada")
-                escaped = True
-                break
-            if cursor.exists() and not cursor.is_dir():
-                refuse(op, "pasta ancestral não é diretório")
-                escaped = True
-                break
-        if escaped:
-            continue
-        target = workdir.joinpath(*parts)
-        if target.is_symlink():
-            refuse(op, "alvo é symlink: escrita fora da cópia recusada")
-            continue
-        if not target.resolve().is_relative_to(workdir):
-            refuse(op, "alvo resolve para fora da cópia recusada")
-            continue
-        if target.exists():
-            mode = target.lstat().st_mode
-            if not stat.S_ISREG(mode):
-                refuse(op, "alvo não é arquivo regular")
+        # Sonda de FS que falha vira recusa, nunca OSError cru.
+        try:
+            cursor = workdir
+            escaped = False
+            for part in parts[:-1]:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    refuse(op, "pasta ancestral é symlink: escrita fora da "
+                               "cópia recusada")
+                    escaped = True
+                    break
+                if cursor.exists() and not cursor.is_dir():
+                    refuse(op, "pasta ancestral não é diretório")
+                    escaped = True
+                    break
+            if escaped:
                 continue
-        elif op.kind == "delete":
-            refuse(op, "delete de arquivo inexistente na cópia")
+            target = workdir.joinpath(*parts)
+            if target.is_symlink():
+                refuse(op, "alvo é symlink: escrita fora da cópia recusada")
+                continue
+            if not target.resolve().is_relative_to(workdir):
+                refuse(op, "alvo resolve para fora da cópia recusada")
+                continue
+            if target.exists():
+                info = target.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    refuse(op, "alvo não é arquivo regular")
+                    continue
+                if op.kind == "write" and info.st_nlink > 1:
+                    # Truncar hardlink escreve no inode compartilhado,
+                    # que pode ser arquivo fora da cópia.
+                    refuse(op, "alvo é hardlink: escrita atravessaria "
+                               "para fora da cópia recusada")
+                    continue
+            elif op.kind == "delete":
+                refuse(op, "delete de arquivo inexistente na cópia")
+                continue
+        except (OSError, ValueError):
+            refuse(op, "caminho não verificável na cópia")
             continue
-    if total > MAX_TOTAL_CONTENT_BYTES:
+        if op.kind == "write":
+            planned_files.add(relative)
+            planned_dirs.update(prefixes)
+    if total > max_total:
         refused.append(RefusedOperation(
             {"kind": "?", "path": "?", "content_sha256": None,
              "content_bytes": total},
-            f"conteúdo total acima do teto de {MAX_TOTAL_CONTENT_BYTES} bytes"))
+            f"conteúdo total acima do teto de {max_total} bytes"))
     return refused
 
 
@@ -291,7 +418,7 @@ class SimulatedWorkspaceExecutor:
             return finish(ExecutionStatus.BLOCKED_POLICY,
                           "Plano simulado não vinculado à aprovação; "
                           "nada foi aplicado.")
-        refused = _validate_plan(self.operations, workdir)
+        refused = _validate_plan(self.operations, workdir, self._limits)
         if refused:
             self.refused = tuple(refused)
             return finish(
