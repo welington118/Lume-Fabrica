@@ -1,0 +1,49 @@
+{
+  "arquivos_alterados": [],
+  "artefato": null,
+  "conclusao": {
+    "resumo": "Exemplo de formato apenas; nada foi executado.",
+    "status": "pendente"
+  },
+  "custo_brl": 0,
+  "data_hora": null,
+  "escopo": {
+    "autorizacao_registrada_em": null,
+    "autorizado": [
+      "somente local, sem publicar"
+    ],
+    "fora_do_escopo": [
+      "push",
+      "PR",
+      "merge",
+      "main/PLAY",
+      "release"
+    ]
+  },
+  "execucoes": [
+    {
+      "ambiente": "exemplo fictício — nenhum comando foi executado",
+      "artefatos": [],
+      "comando": "./gradlew testDebugUnitTest",
+      "numeros": null,
+      "onde": "local",
+      "status": "pendente",
+      "tentativas": 0
+    }
+  ],
+  "executor": null,
+  "exemplo_ficticio": true,
+  "falhas_pre_existentes": [],
+  "limitacoes": [
+    "Exemplo fictício: não é evidência de execução real."
+  ],
+  "projeto": {
+    "branch": "dev/exemplo",
+    "commit_base": null,
+    "nome": "Projeto Exemplo",
+    "pr": null,
+    "repositorio": "exemplo/projeto-exemplo"
+  },
+  "proxima_operacao_autorizacao": null,
+  "versao_schema": 1
+}

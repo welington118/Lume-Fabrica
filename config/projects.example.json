@@ -1,1 +1,24 @@
-{"projects":[{"authorized_branch":"main","build_command":"./gradlew assembleDebug","id":"lume-launcher","local_path":"","name":"Lume Launcher","note":"Exemplo de cadastro. A fábrica não modifica este projeto sem branch isolada, Pull Request e aprovação para branch protegida.","repository":"welington118/Lume2-Launcher","test_command":"./gradlew test"},{"authorized_branch":"main","build_command":"./gradlew assembleDebug","id":"toquetexto","local_path":"","name":"ToqueTexto","note":"Confirmar nome real do repositório e branch autorizada antes de qualquer integração.","repository":"welington118/ToqueTexto","test_command":"./gradlew test"}]}
+{
+  "projects": [
+    {
+      "authorized_branch": "dev/isolada-exemplo",
+      "build_command": "./gradlew assembleDebug",
+      "id": "lume-launcher",
+      "local_path": "",
+      "name": "Lume Launcher",
+      "note": "Exemplo: confirmar repositorio e branch isolada real antes de qualquer integracao; main/master/PLAY nunca sao branch autorizada da fabrica.",
+      "repository": "welington118/Lume2-Launcher",
+      "test_command": "./gradlew test"
+    },
+    {
+      "authorized_branch": "dev/isolada-exemplo",
+      "build_command": "./gradlew assembleDebug",
+      "id": "toquetexto",
+      "local_path": "",
+      "name": "ToqueTexto",
+      "note": "Exemplo: confirmar repositorio e branch isolada real antes de qualquer integracao; main/master/PLAY nunca sao branch autorizada da fabrica.",
+      "repository": "welington118/ToqueTexto",
+      "test_command": "./gradlew test"
+    }
+  ]
+}

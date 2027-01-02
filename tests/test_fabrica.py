@@ -20,7 +20,7 @@ class FabricaTest(unittest.TestCase):
         self.project = Project(
             id="lume-launcher", name="Lume Launcher",
             repository="welington118/Lume2-Launcher",
-            authorized_branch="main", local_path=str(self.root / "app"),
+            authorized_branch="dev/isolada", local_path=str(self.root / "app"),
         )
         app = self.root / "app"
         (app / "app/src/main").mkdir(parents=True)
@@ -61,7 +61,7 @@ class FabricaTest(unittest.TestCase):
         for expected in (TaskStatus.PENDING, TaskStatus.FAILED):
             claimed = self.store.claim_next_task()
             self.assertEqual(claimed.id, task_id)
-            self.assertEqual(self.store.fail_task(task_id, "erro de teste"), expected)
+            self.assertEqual(self.store.fail_task(task_id, "erro de teste", backoff_seconds=0), expected)
         self.assertIsNone(self.store.claim_next_task())
 
     def test_interrupted_task_is_recovered(self):
