@@ -17,7 +17,13 @@ exige revisão do caminho legítimo e de suas guardas:
   de orfao na limpeza oportunista (so nome exato de temporario,
   arquivo regular via lstat, pid dono morto + mtime >=1 h ou legado
   sem pid >=24 h; temporario de execucao viva nunca apagado -
-  revisado na sonda backup-residuais 2026-12-31);
+  revisado na sonda backup-residuais 2026-12-31); restore_backup
+  copia o backup p/ temporario marcado O_EXCL 0600 (os.open/os.fdopen/
+  write), valida sha256/integrity_check/conteudo no temporario
+  (sqlite3.connect x2), hardlink_to atomico p/ caminho novo limpo
+  (destino existente ou com sidecar recusado), unlink so do
+  temporario/sidecars que ele criou - revisado na sonda
+  restore-seguro 2026-12-31;
 - simulated_operation.py / android_mock_pipeline.py: só dentro do
   workdir resolvido, plano/spec vinculados à aprovação, _validate_*
   recusa absoluto/".."/symlink/sensível/ignorado antes de aplicar,
@@ -67,11 +73,13 @@ EXPECTED = Counter({
     ("simulated_operation.py", "unlink"): 2,
     ("simulated_operation.py", "write"): 1,
     ("simulated_operation.py", "write_bytes"): 1,
-    ("store.py", "mkdir"): 2,
-    ("store.py", "os.open"): 2,
-    ("store.py", "sqlite3.connect"): 2,
-    ("store.py", "unlink"): 2,
-    ("store.py", "hardlink_to"): 1,
+    ("store.py", "mkdir"): 3,
+    ("store.py", "os.fdopen"): 1,
+    ("store.py", "os.open"): 5,
+    ("store.py", "sqlite3.connect"): 4,
+    ("store.py", "unlink"): 5,
+    ("store.py", "write"): 1,
+    ("store.py", "hardlink_to"): 2,
     ("workspace_evidence.py", "mkdir"): 1,
     ("workspace_evidence.py", "os.fchmod"): 3,
     ("workspace_evidence.py", "os.fdopen"): 3,

@@ -223,6 +223,13 @@ class ContratoEntradaExecutorTest(unittest.TestCase):
                 if name == "store.py" and receiver in (
                         "self.db", "backup_db"):
                     continue  # SQLite (banco e snapshot), não executor
+                if name == "store.py" and receiver in ("check", "fold") \
+                        and _enclosing_function(tree, node) == \
+                        "restore_backup":
+                    # SQLite no temporario de restore (integrity_check
+                    # e dobra do WAL), nao executor; revisado na
+                    # sonda restore-seguro 2026-12-31.
+                    continue
                 if name == "store.py" and receiver == "self.cursor()" \
                         and _enclosing_function(tree, node) == "execute":
                     # _StoreConnection.execute delegando ao cursor
@@ -301,6 +308,13 @@ class ContratoEntradaExecutorTest(unittest.TestCase):
                         "self.db", "backup_db") \
                         and node.attr == "execute":
                     continue  # SQLite (banco e snapshot), não executor
+                if name == "store.py" and receiver in ("check", "fold") \
+                        and node.attr == "execute" \
+                        and _enclosing_function(tree, node) == \
+                        "restore_backup":
+                    # Idem test_execute_so_dentro_do_gate_ou_super:
+                    # SQLite no temporario de restore, nao executor.
+                    continue
                 if name == "store.py" and node.attr == "execute" and (
                         receiver in ("super()", "self.cursor()")) \
                         and _enclosing_function(tree, node) == "execute":

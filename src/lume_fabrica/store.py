@@ -749,8 +749,8 @@ BUSY_TIMEOUT_MAX_MS = 600_000
 BACKUP_TMP_ORPHAN_MIN_AGE_SECONDS = 3600
 BACKUP_TMP_LEGACY_MIN_AGE_SECONDS = 24 * 3600
 _BACKUP_TMP_RE = re.compile(
-    r"^\.fabrica-backup-(?:(?P<pid>[0-9]{1,10})-)?(?P<token>[0-9a-f]{16})"
-    r"\.tmp(?P<sidecar>-wal|-shm|-journal)?$")
+    r"^\.fabrica-(?:backup|restore)-(?:(?P<pid>[0-9]{1,10})-)?"
+    r"(?P<token>[0-9a-f]{16})\.tmp(?P<sidecar>-wal|-shm|-journal)?$")
 
 
 class StoreBusyError(sqlite3.OperationalError):
@@ -1654,6 +1654,143 @@ class Store:
             # nome temporario mantem o destino completo (mesmo inode).
             tmp.unlink(missing_ok=True)
         return dest
+
+    @staticmethod
+    def restore_backup(source: str | Path, destination: str | Path, *,
+                       expected_sha256: str | None = None) -> dict:
+        """Restaura um backup p/ caminho NOVO, sem tocar o original.
+
+        Copiar o backup por cima de um .db existente deixando o -wal
+        velho ao lado ressuscita em silencio dados pos-backup (sonda
+        restauracao-interrupcao 2026-12-31). Por isso: destino
+        existente/symlink ou com sidecar (-wal/-shm/-journal) ao lado
+        e recusado sem tocar em nada; backup com sidecar tambem e
+        recusado (estado pode viver no WAL: gere um backup_to e
+        restaure so o arquivo principal). A copia vai p/ temporario
+        marcado no mesmo diretorio (O_EXCL 0600), com sha256
+        conferido (e comparado a expected_sha256 se dado),
+        integrity_check e abertura completa do Store no temporario
+        (migra/valida conteudo antes do nome final existir); so
+        entao hardlink atomico sem sobrescrever + fsync do diretorio.
+        Kill no meio deixa no maximo o temporario marcado (recolhido
+        pela limpeza oportunista: pid morto + mtime >1 h), nunca um
+        destino parcial confundivel com restauracao concluida. O
+        backup de origem e aberto so p/ leitura de bytes (nunca via
+        SQLite, que poderia recuperar/alterar sidecars) e nao muda.
+        Restauracao valida nao e autenticidade do backup.
+        """
+        for label, value in (("backup", source), ("destino", destination)):
+            if not isinstance(value, (str, Path)) \
+                    or not str(value).strip():
+                raise ValueError(f"restore: {label} vazio")
+        src, dest = Path(source), Path(destination)
+        for label, path in (("backup", src), ("destino", dest)):
+            if path.name in ("", ".", "..") or path.name.endswith(
+                    ("-wal", "-shm", "-journal")):
+                raise ValueError(f"restore: nome de {label} inválido")
+        if expected_sha256 is not None and not re.fullmatch(
+                r"[0-9a-f]{64}", expected_sha256):
+            raise ValueError("restore: sha256 esperado inválido")
+        if src.is_symlink() or not src.is_file() \
+                or src.stat().st_size == 0:
+            raise ValueError(
+                "restore: backup ausente, vazio ou symlink")
+        for suffix in ("-wal", "-shm", "-journal"):
+            if Path(str(src) + suffix).exists() or \
+                    Path(str(src) + suffix).is_symlink():
+                raise ValueError(
+                    "restore: backup com sidecar ao lado recusado; "
+                    "estado pode estar no WAL - gere um snapshot com "
+                    "backup e restaure só o arquivo principal")
+        if dest.is_symlink() or dest.exists():
+            raise ValueError(
+                "restore: destino já existe ou é symlink; restaure "
+                "p/ caminho novo e aponte --db p/ ele")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(dest) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                raise ValueError(
+                    "restore: sidecar antigo ao lado do destino "
+                    "recusado (WAL velho ressuscitaria dados "
+                    "pós-backup); escolha caminho novo limpo")
+        if dest.resolve() == src.resolve():
+            raise ValueError("restore: destino é o próprio backup")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or dest.exists():
+            raise ValueError(
+                "restore: destino já existe ou é symlink; restaure "
+                "p/ caminho novo e aponte --db p/ ele")
+        _cleanup_orphan_backup_tmps(dest.parent)
+        tmp = dest.parent / (f".fabrica-restore-{os.getpid()}-"
+                             f"{secrets.token_hex(8)}.tmp")
+        digest = hashlib.sha256()
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+                while chunk := inp.read(1024 * 1024):
+                    digest.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            sha256 = digest.hexdigest()
+            if expected_sha256 is not None \
+                    and sha256 != expected_sha256:
+                raise ValueError(
+                    "restore: sha256 do backup diverge do esperado; "
+                    "nada restaurado")
+            check = sqlite3.connect(tmp)
+            try:
+                verdict = [tuple(r) for r in check.execute(
+                    "PRAGMA integrity_check(10)")]
+            finally:
+                check.close()
+            if verdict != [("ok",)]:
+                raise sqlite3.DatabaseError(
+                    "restore: backup não passou no integrity_check; "
+                    "nada restaurado")
+            restored = Store(tmp)  # migra e valida o conteudo gravado
+            try:
+                restored.status()
+            finally:
+                restored.close()
+            # Dobra qualquer WAL do temporario p/ o arquivo principal:
+            # sidecar do tmp nao acompanha o hardlink p/ o destino.
+            fold = sqlite3.connect(tmp)
+            try:
+                fold.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                fold.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                fold.close()
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(str(tmp) + suffix).unlink(missing_ok=True)
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(dest) + suffix)
+                if sidecar.exists() or sidecar.is_symlink():
+                    raise ValueError(
+                        "restore: sidecar surgiu ao lado do destino; "
+                        "nada restaurado")
+            try:
+                dest.hardlink_to(tmp)
+            except FileExistsError as exc:
+                raise ValueError(
+                    "restore: destino já existe ou é symlink; "
+                    "restaure p/ caminho novo") from exc
+            dir_fd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            tmp.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(str(tmp) + suffix).unlink(missing_ok=True)
+        return {"path": dest, "sha256": sha256,
+                "schema_version": SCHEMA_VERSION}
 
     def close(self) -> None:
         self.db.close()

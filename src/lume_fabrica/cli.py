@@ -107,7 +107,35 @@ def main(argv: list[str] | None = None) -> int:
         help="Snapshot consistente do banco (inclui WAL) p/ arquivo novo.")
     backup.add_argument("output", help="Destino novo; nunca sobrescreve.")
 
+    restore = sub.add_parser(
+        "restore",
+        help="Restaura um backup p/ caminho novo (nunca por cima).")
+    restore.add_argument("backup", help="Arquivo de backup válido.")
+    restore.add_argument(
+        "destination",
+        help="Caminho novo, sem sidecars ao lado; aponte --db p/ ele.")
+    restore.add_argument(
+        "--sha256", default=None,
+        help="SHA-256 esperado do backup; divergência recusa.")
+
     args = parser.parse_args(argv)
+    if args.command == "restore":
+        # Restaurar nao abre nem cria o banco de --db: o destino e um
+        # caminho novo validado antes de existir; copiar por cima de
+        # um .db com -wal velho ao lado ressuscitaria dados
+        # pos-backup em silencio (sonda 2026-12-31).
+        try:
+            result = Store.restore_backup(
+                args.backup, args.destination,
+                expected_sha256=args.sha256)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            _print_error(str(exc))
+            return 2
+        _print({"restored": str(result["path"]),
+                "backup": args.backup,
+                "sha256": result["sha256"],
+                "schema_version": result["schema_version"]})
+        return 0
     if args.command in {"audit", "sha256"}:
         # Leitura pura nao pode depender do banco: antes, audit com o
         # banco padrao criava .lume-fabrica/fabrica.db dentro da pasta
